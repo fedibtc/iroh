@@ -180,6 +180,7 @@ examples = [
   "dep:parse-size",
   "iroh-base/ticket"
 ]
+no_holepunch = []
 
 [package.metadata.docs.rs]
 all-features = true
