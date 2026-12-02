@@ -2015,10 +2015,14 @@ fn find_flags(state: &netmon::State, ip: IpAddr) -> Option<Ipv6AddrFlags> {
 }
 
 fn new_re_stun_timer(initial_delay: bool) -> time::Interval {
-    // Pick a random duration between 20 and 26 seconds (just under 30s,
-    // a common UDP NAT timeout on Linux,etc)
+    // Pick a random duration between 270 and 300 seconds. Each report sends
+    // QUIC address discovery handshakes to several relays, which costs an idle
+    // endpoint far more bytes than anything else it does. Direct paths keep
+    // their own NAT mappings alive, and a network change triggers a report
+    // right away, so a slower periodic report only delays noticing a NAT
+    // rebinding without a network change.
     let mut rng = rand::rng();
-    let d: Duration = rng.random_range(Duration::from_secs(20)..=Duration::from_secs(26));
+    let d: Duration = rng.random_range(Duration::from_secs(270)..=Duration::from_secs(300));
     if initial_delay {
         debug!("scheduling periodic_stun to run in {}s", d.as_secs());
         time::interval_at(time::Instant::now() + d, d)
