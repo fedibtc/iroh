@@ -169,3 +169,82 @@ impl RttActor {
         self.metrics.connection_handshake_success.inc();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use n0_future::time::{self, Duration};
+    use testresult::TestResult;
+
+    use super::*;
+    use crate::{endpoint::Endpoint, RelayMode};
+
+    const TEST_ALPN: &[u8] = b"n0/iroh/test/rtt-actor";
+
+    /// Regression test: the actor must forget a connection once it is gone.
+    ///
+    /// The actor keeps a weak handle to every connection it is told about, until the
+    /// remote's connection type watcher ends. That watcher lives as long as the remote is
+    /// known to the endpoint, so for a remote that is dialed again and again the handles
+    /// accumulated, and each weak handle kept the allocation of its closed connection:
+    /// memory grew with every handshake.
+    #[tokio::test]
+    async fn test_actor_forgets_closed_connections() -> TestResult {
+        let server = Endpoint::builder()
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let client = Endpoint::builder()
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        let accept = task::spawn({
+            let server = server.clone();
+            async move {
+                while let Some(incoming) = server.accept().await {
+                    if let Ok(connecting) = incoming.accept() {
+                        if let Ok(conn) = connecting.await {
+                            task::spawn(async move { conn.closed().await });
+                        }
+                    }
+                }
+            }
+        });
+        let mut actor = test_actor();
+        let addr = server.node_addr().await?;
+        for _ in 0..4 {
+            let conn = client.connect(addr.clone(), TEST_ALPN).await?;
+            actor.handle_new_connection(
+                conn.inner.weak_handle(),
+                client.conn_type(addr.node_id)?.stream(),
+                addr.node_id,
+            );
+            conn.close(0u32.into(), b"done");
+        }
+
+        // The remote stays known, so only a closed connection can end its stream.
+        time::timeout(Duration::from_secs(10), async {
+            while !actor.connection_events.is_empty() {
+                let _ = time::timeout(
+                    Duration::from_millis(100),
+                    actor.connection_events.next(),
+                )
+                .await;
+            }
+        })
+        .await
+        .map_err(|_| "the actor kept closed connections")?;
+
+        accept.abort();
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+
+    fn test_actor() -> RttActor {
+        RttActor {
+            connection_events: Default::default(),
+            metrics: Default::default(),
+        }
+    }
+}
