@@ -51,18 +51,13 @@ mod remote_info;
 /// attempted more frequently than at this interval.
 const HOLEPUNCH_ATTEMPTS_INTERVAL: Duration = Duration::from_secs(5);
 
-/// The latency at or under which we don't try to upgrade to a better path.
-const GOOD_ENOUGH_LATENCY: Duration = Duration::from_millis(10);
-
 // TODO: use this
 // /// How long since the last activity we try to keep an established endpoint peering alive.
 // ///
 // /// It's also the idle time at which we stop doing QAD queries to keep NAT mappings alive.
 // pub(super) const SESSION_ACTIVE_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// How often we try to upgrade to a better path.
-///
-/// Even if we have some non-relay route that works.
+/// How often we try to upgrade a connection without an IP path to a better path.
 const UPGRADE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The time after which an idle [`RemoteStateActor`] stops.
@@ -752,31 +747,21 @@ impl RemoteStateActor {
 
     /// Handles regularly checking if any paths need hole punching currently
     ///
-    /// Currently we need to have 1 IP path, with a good enough latency.
+    /// Currently we need to have 1 IP path.
     fn check_connections(&mut self) {
         let mut is_goodenough = true;
         for conn_state in self.connections.values() {
             let mut is_conn_goodenough = false;
             if let Some(conn) = conn_state.handle.upgrade() {
-                let min_ip_rtt = conn_state
+                // Any IP path is good enough, however slow: holepunching again
+                // only retries the candidates it already tried, and new
+                // candidates trigger holepunching by themselves. Retrying every
+                // interval costs each connection a round of path challenges,
+                // padded to 1200 bytes, every minute.
+                is_conn_goodenough = conn_state
                     .paths
                     .iter()
-                    .filter_map(|(path_id, addr)| {
-                        if addr.is_ip() {
-                            conn.path_stats(*path_id).map(|stats| stats.rtt)
-                        } else {
-                            None
-                        }
-                    })
-                    .min();
-
-                if let Some(min_ip_rtt) = min_ip_rtt {
-                    let is_latency_goodenough = min_ip_rtt <= GOOD_ENOUGH_LATENCY;
-                    is_conn_goodenough = is_latency_goodenough;
-                } else {
-                    // No IP transport found
-                    is_conn_goodenough = false;
-                }
+                    .any(|(path_id, addr)| addr.is_ip() && conn.path_stats(*path_id).is_some());
             }
             is_goodenough &= is_conn_goodenough;
         }
