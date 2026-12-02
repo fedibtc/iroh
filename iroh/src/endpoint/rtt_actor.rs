@@ -10,7 +10,15 @@ use n0_future::{
 use tokio::sync::mpsc;
 use tracing::{debug, info_span, Instrument};
 
+use n0_future::time::{self, Duration, Interval, MissedTickBehavior};
+
 use crate::{magicsock::ConnectionType, metrics::MagicsockMetrics, watchable::WatcherStream};
+
+/// How often the actor checks whether a connection it watches is gone.
+///
+/// Nothing else wakes the actor for a connection whose path stopped changing, and its
+/// weak handle keeps the connection's allocation until the actor drops it.
+const LIVENESS_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub(super) struct RttHandle {
@@ -24,6 +32,7 @@ impl RttHandle {
         let mut actor = RttActor {
             connection_events: Default::default(),
             metrics,
+            liveness_check_interval: LIVENESS_CHECK_INTERVAL,
         };
         let (msg_tx, msg_rx) = mpsc::channel(16);
         let handle = task::spawn(
@@ -63,6 +72,8 @@ struct RttActor {
     #[debug("MergeUnbounded<WatcherStream<ConnectionType>>")]
     connection_events: MergeUnbounded<MappedStream>,
     metrics: Arc<MagicsockMetrics>,
+    /// [`LIVENESS_CHECK_INTERVAL`], shorter in tests.
+    liveness_check_interval: Duration,
 }
 
 #[derive(Debug)]
@@ -74,6 +85,9 @@ struct MappedStream {
     /// This an indiciator of whether this connection was direct before.
     /// This helps establish metrics on number of connections that became direct.
     was_direct_before: bool,
+    /// Wakes the stream to end it once the connection is gone, which drops the weak
+    /// handle and with it the connection's allocation.
+    liveness_check: Interval,
 }
 
 struct ConnectionEvent {
@@ -93,6 +107,11 @@ impl Stream for MappedStream {
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
+        while self.liveness_check.poll_tick(cx).is_ready() {
+            if !self.connection.is_alive() {
+                return Poll::Ready(None);
+            }
+        }
         match Pin::new(&mut self.stream).poll_next(cx) {
             Poll::Ready(Some(new_conn_type)) => {
                 let mut became_direct = false;
@@ -160,11 +179,14 @@ impl RttActor {
         conn_type_changes: WatcherStream<ConnectionType>,
         node_id: NodeId,
     ) {
+        let mut liveness_check = time::interval(self.liveness_check_interval);
+        liveness_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         self.connection_events.push(MappedStream {
             stream: conn_type_changes,
             connection,
             node_id,
             was_direct_before: false,
+            liveness_check,
         });
         self.metrics.connection_handshake_success.inc();
     }
@@ -172,7 +194,6 @@ impl RttActor {
 
 #[cfg(test)]
 mod tests {
-    use n0_future::time::{self, Duration};
     use testresult::TestResult;
 
     use super::*;
@@ -225,11 +246,8 @@ mod tests {
         // The remote stays known, so only a closed connection can end its stream.
         time::timeout(Duration::from_secs(10), async {
             while !actor.connection_events.is_empty() {
-                let _ = time::timeout(
-                    Duration::from_millis(100),
-                    actor.connection_events.next(),
-                )
-                .await;
+                let _ =
+                    time::timeout(Duration::from_millis(100), actor.connection_events.next()).await;
             }
         })
         .await
@@ -245,6 +263,7 @@ mod tests {
         RttActor {
             connection_events: Default::default(),
             metrics: Default::default(),
+            liveness_check_interval: Duration::from_millis(50),
         }
     }
 }
