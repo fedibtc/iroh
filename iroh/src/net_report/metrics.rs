@@ -14,4 +14,16 @@ pub struct Metrics {
     pub portmap_attempts: Counter,
     /// Number of times an external address was obtained via port mapping.
     pub portmap_external_address_updated: Counter,
+
+    /// UDP payload bytes sent on QUIC address discovery connections to relays.
+    ///
+    /// These connections share the endpoint's socket, so these bytes are also
+    /// in the socket's direct-path counters.
+    pub qad_send_bytes: Counter,
+    /// UDP payload bytes received on QUIC address discovery connections.
+    pub qad_recv_bytes: Counter,
+    /// UDP datagrams sent on QUIC address discovery connections.
+    pub qad_send_datagrams: Counter,
+    /// UDP datagrams received on QUIC address discovery connections.
+    pub qad_recv_datagrams: Counter,
 }

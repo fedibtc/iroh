@@ -628,8 +628,16 @@ impl Socket {
             match remote_addr {
                 transports::Addr::Ip(SocketAddr::V4(..)) => {
                     self.metrics.socket.recv_data_ipv4.inc_by(noq_meta.len as _);
+                    self.metrics
+                        .socket
+                        .recv_datagrams_ipv4
+                        .inc_by(datagram_count as _);
                 }
                 transports::Addr::Ip(SocketAddr::V6(..)) => {
+                    self.metrics
+                        .socket
+                        .recv_datagrams_ipv6
+                        .inc_by(datagram_count as _);
                     self.metrics.socket.recv_data_ipv6.inc_by(noq_meta.len as _);
                 }
                 transports::Addr::Relay(src_url, src_node) => {
@@ -637,6 +645,10 @@ impl Socket {
                         .socket
                         .recv_data_relay
                         .inc_by(noq_meta.len as _);
+                    self.metrics
+                        .socket
+                        .recv_datagrams_relay
+                        .inc_by(datagram_count as _);
 
                     // Fill in the correct mapped address
                     let mapped_addr = self

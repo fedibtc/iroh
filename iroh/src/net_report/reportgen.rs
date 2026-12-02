@@ -1060,13 +1060,28 @@ mod tests {
         let quic_client = iroh_relay::quic::QuicClient::new(ep.clone(), client_config);
         let dns_resolver = DnsResolver::default();
 
-        let (report, conn) =
-            super::super::run_probe_v4(relay, quic_client, dns_resolver, CancellationToken::new())
-                .await
-                .unwrap();
+        let metrics = Arc::new(super::super::Metrics::default());
+        let (report, conn) = super::super::run_probe_v4(
+            relay,
+            quic_client,
+            dns_resolver,
+            metrics.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(report.addr, client_addr);
+        // The handshake and the observed address frame both moved bytes.
+        let stats = conn.conn.stats();
         drop(conn);
+        assert!(stats.udp_tx.bytes > 0 && stats.udp_rx.bytes > 0);
+        // Dropping the last handle adds everything the connection had moved.
+        assert!(metrics.qad_send_bytes.get() >= stats.udp_tx.bytes);
+        assert!(metrics.qad_recv_bytes.get() >= stats.udp_rx.bytes);
+        assert!(metrics.qad_send_datagrams.get() >= stats.udp_tx.datagrams);
+        assert!(metrics.qad_recv_datagrams.get() >= stats.udp_rx.datagrams);
+        assert!(metrics.qad_send_datagrams.get() > 0);
         ep.wait_idle().await;
         server.shutdown().await?;
         Ok(())

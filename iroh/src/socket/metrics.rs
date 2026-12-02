@@ -27,6 +27,18 @@ pub struct Metrics {
     pub recv_data_ipv6: Counter,
     /// Number of QUIC datagrams received.
     pub recv_datagrams: Counter,
+    /// Number of datagrams sent over IPv4.
+    pub send_datagrams_ipv4: Counter,
+    /// Number of datagrams sent over IPv6.
+    pub send_datagrams_ipv6: Counter,
+    /// Number of datagrams sent over the relay transport.
+    pub send_datagrams_relay: Counter,
+    /// Number of datagrams received over IPv4.
+    pub recv_datagrams_ipv4: Counter,
+    /// Number of datagrams received over IPv6.
+    pub recv_datagrams_ipv6: Counter,
+    /// Number of datagrams received over the relay transport.
+    pub recv_datagrams_relay: Counter,
     /// Number of receive events that used GRO (coalesced datagram batches).
     ///
     /// This counts batches, not the individual datagrams within them. See

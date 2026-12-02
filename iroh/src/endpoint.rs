@@ -2540,6 +2540,9 @@ mod tests {
                 // Validate holepunch metrics.
                 assert_eq!(ep.metrics().socket.num_conns_opened.get(), 1);
                 assert_eq!(ep.metrics().socket.num_conns_direct.get(), 1);
+                // The handshake went through the relay.
+                assert!(ep.metrics().socket.send_datagrams_relay.get() > 0);
+                assert!(ep.metrics().socket.recv_datagrams_relay.get() > 0);
             }
 
             send.write_all(b"close please").await.anyerr()?;
@@ -2926,6 +2929,70 @@ mod tests {
 
         assert_eq!(&data, b"Hello, world!");
 
+        Ok(())
+    }
+
+    /// Counts each datagram of a coalesced (GSO/GRO) batch, not the batch.
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    #[traced_test]
+    async fn endpoint_counts_direct_datagrams() -> Result {
+        const PAYLOAD: usize = 1024 * 1024;
+        // No QUIC packet is larger than this; an IPv4 path never carries more.
+        const MAX_UDP_PAYLOAD: u64 = 1500;
+
+        let disco = MemoryLookup::new();
+        let server = Endpoint::builder(presets::Minimal)
+            .address_lookup(disco.clone())
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let client = Endpoint::builder(presets::Minimal)
+            .address_lookup(disco.clone())
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind()
+            .await?;
+        disco.add_endpoint_info(server.addr());
+        disco.add_endpoint_info(client.addr());
+
+        let accept = tokio::spawn({
+            let server = server.clone();
+            async move {
+                let conn = server.accept().await.anyerr()?.await.anyerr()?;
+                let mut recv = conn.accept_uni().await.anyerr()?;
+                let data = recv.read_to_end(PAYLOAD).await.anyerr()?;
+                assert_eq!(data.len(), PAYLOAD);
+                conn.close(0u8.into(), b"done");
+                n0_error::Ok(())
+            }
+        });
+        let conn = client.connect(server.id(), TEST_ALPN).await?;
+        let mut send = conn.open_uni().await.anyerr()?;
+        send.write_all(&vec![7u8; PAYLOAD]).await.anyerr()?;
+        send.finish().anyerr()?;
+        accept.await.anyerr()??;
+        conn.closed().await;
+
+        let sent = &client.metrics().socket;
+        let received = &server.metrics().socket;
+        let sent_bytes = sent.send_ipv4.get() + sent.send_ipv6.get();
+        let sent_datagrams = sent.send_datagrams_ipv4.get() + sent.send_datagrams_ipv6.get();
+        let received_bytes = received.recv_data_ipv4.get() + received.recv_data_ipv6.get();
+        let received_datagrams =
+            received.recv_datagrams_ipv4.get() + received.recv_datagrams_ipv6.get();
+        assert_eq!(sent.send_datagrams_relay.get(), 0);
+        assert_eq!(received.recv_datagrams_relay.get(), 0);
+        // Counting batches instead of datagrams breaks these bounds.
+        assert!(sent_bytes >= PAYLOAD as u64);
+        assert!(sent_datagrams * MAX_UDP_PAYLOAD >= sent_bytes);
+        assert!(received_bytes >= PAYLOAD as u64);
+        assert!(received_datagrams * MAX_UDP_PAYLOAD >= received_bytes);
+        // The server hears only the client, and loopback loses nothing that
+        // QUIC would then send twice.
+        assert!(received_datagrams <= sent_datagrams);
+
+        client.close().await;
+        server.close().await;
         Ok(())
     }
 
