@@ -1016,6 +1016,7 @@ impl EndpointInner {
         // through to noq. We set the first byte of the packet to zero, which makes noq ignore
         // the packet if grease_quic_bit is set to false.
         endpoint_config.grease_quic_bit(false);
+        endpoint_config.cid_generator(Arc::new(|| Box::new(ShortCidGenerator)));
 
         let local_addrs_watch = transports.local_addrs_watch();
         let transports_network_change = transports.create_network_change_sender();
@@ -2125,6 +2126,32 @@ impl Display for DirectAddrType {
             DirectAddrType::Qad4LocalPort => write!(f, "qad4localport"),
             DirectAddrType::Config => write!(f, "config"),
         }
+    }
+}
+
+/// Length of the connection IDs this endpoint issues.
+///
+/// Every QUIC packet sent to us carries one of our connection IDs, and noq
+/// defaults to 8 bytes. An endpoint holds few connections, so 4 random bytes
+/// keep them apart (noq draws again on a clash) and save 4 bytes on every
+/// packet. Multipath needs non-empty connection IDs, so they cannot be dropped.
+const LOCAL_CID_LEN: usize = 4;
+
+/// Issues random connection IDs of [`LOCAL_CID_LEN`] bytes.
+#[derive(Debug)]
+struct ShortCidGenerator;
+
+impl noq::ConnectionIdGenerator for ShortCidGenerator {
+    fn generate_cid(&mut self) -> noq::ConnectionId {
+        noq::ConnectionId::new(&rand::random::<[u8; LOCAL_CID_LEN]>())
+    }
+
+    fn cid_len(&self) -> usize {
+        LOCAL_CID_LEN
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
     }
 }
 
