@@ -24,7 +24,26 @@ pub const N0_DNS_NODE_ORIGIN_STAGING: &str = "staging-dns.iroh.link";
 
 /// The DNS resolver used throughout `iroh`.
 #[derive(Debug, Clone)]
-pub struct DnsResolver(TokioResolver);
+pub struct DnsResolver {
+    resolver: TokioResolver,
+    addr_lookup: AddrLookup,
+}
+
+/// Who resolves host names to addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AddrLookup {
+    /// The hickory resolver, like every other record type.
+    Hickory,
+    /// The operating system's resolver (`getaddrinfo`).
+    ///
+    /// Android has no `/etc/resolv.conf`, so hickory falls back to public
+    /// nameservers there, IPv6 ones included. On a network that drops IPv6,
+    /// lookups of relay hosts then time out and no relay can be reached.
+    /// Android's own resolver uses the active network's DNS, and Private DNS
+    /// when the user turned it on.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    System,
+}
 
 impl DnsResolver {
     /// Create a new DNS resolver with sensible cross-platform defaults.
@@ -33,8 +52,13 @@ impl DnsResolver {
     /// This does not work at least on some Androids, therefore we fallback
     /// to the default `ResolverConfig` which uses eg. to google's `8.8.8.8` or `8.8.4.4`.
     pub fn new() -> Self {
-        let (system_config, mut options) =
-            hickory_resolver::system_conf::read_system_conf().unwrap_or_default();
+        let system_conf = hickory_resolver::system_conf::read_system_conf();
+        let addr_lookup = if cfg!(target_os = "android") && system_conf.is_err() {
+            AddrLookup::System
+        } else {
+            AddrLookup::Hickory
+        };
+        let (system_config, mut options) = system_conf.unwrap_or_default();
 
         // Copy all of the system config, but strip the bad windows nameservers.  Unfortunately
         // there is no easy way to do this.
@@ -57,7 +81,10 @@ impl DnsResolver {
         let mut builder =
             TokioResolver::builder_with_config(config, TokioConnectionProvider::default());
         *builder.options_mut() = options;
-        DnsResolver(builder.build())
+        DnsResolver {
+            resolver: builder.build(),
+            addr_lookup,
+        }
     }
 
     /// Create a new DNS resolver configured with a single UDP DNS nameserver.
@@ -71,18 +98,18 @@ impl DnsResolver {
 
         let builder =
             TokioResolver::builder_with_config(config, TokioConnectionProvider::default());
-        DnsResolver(builder.build())
+        DnsResolver::from(builder.build())
     }
 
     /// Removes all entries from the cache.
     pub fn clear_cache(&self) {
-        self.0.clear_cache();
+        self.resolver.clear_cache();
     }
 
     /// Lookup a TXT record.
     pub async fn lookup_txt(&self, host: impl ToString, timeout: Duration) -> Result<TxtLookup> {
         let host = host.to_string();
-        let res = time::timeout(timeout, self.0.txt_lookup(host)).await??;
+        let res = time::timeout(timeout, self.resolver.txt_lookup(host)).await??;
         Ok(TxtLookup(res))
     }
 
@@ -93,8 +120,15 @@ impl DnsResolver {
         timeout: Duration,
     ) -> Result<impl Iterator<Item = IpAddr>> {
         let host = host.to_string();
-        let addrs = time::timeout(timeout, self.0.ipv4_lookup(host)).await??;
-        Ok(addrs.into_iter().map(|ip| IpAddr::V4(ip.0)))
+        let addrs: Vec<IpAddr> = match self.addr_lookup {
+            AddrLookup::Hickory => time::timeout(timeout, self.resolver.ipv4_lookup(host))
+                .await??
+                .into_iter()
+                .map(|ip| IpAddr::V4(ip.0))
+                .collect(),
+            AddrLookup::System => system_lookup(host, false, timeout).await?,
+        };
+        Ok(addrs.into_iter())
     }
 
     /// Perform an ipv6 lookup with a timeout.
@@ -104,8 +138,15 @@ impl DnsResolver {
         timeout: Duration,
     ) -> Result<impl Iterator<Item = IpAddr>> {
         let host = host.to_string();
-        let addrs = time::timeout(timeout, self.0.ipv6_lookup(host)).await??;
-        Ok(addrs.into_iter().map(|ip| IpAddr::V6(ip.0)))
+        let addrs: Vec<IpAddr> = match self.addr_lookup {
+            AddrLookup::Hickory => time::timeout(timeout, self.resolver.ipv6_lookup(host))
+                .await??
+                .into_iter()
+                .map(|ip| IpAddr::V6(ip.0))
+                .collect(),
+            AddrLookup::System => system_lookup(host, true, timeout).await?,
+        };
+        Ok(addrs.into_iter())
     }
 
     /// Resolve IPv4 and IPv6 in parallel with a timeout.
@@ -278,8 +319,28 @@ impl Default for DnsResolver {
 
 impl From<TokioResolver> for DnsResolver {
     fn from(resolver: TokioResolver) -> Self {
-        DnsResolver(resolver)
+        DnsResolver {
+            resolver,
+            addr_lookup: AddrLookup::Hickory,
+        }
     }
+}
+
+/// The addresses of one family that the operating system's resolver returns
+/// for `host`.
+async fn system_lookup(host: String, ipv6: bool, timeout: Duration) -> Result<Vec<IpAddr>> {
+    let addrs = time::timeout(timeout, tokio::net::lookup_host((host.as_str(), 0))).await??;
+    let addrs: Vec<IpAddr> = addrs
+        .map(|addr| addr.ip())
+        .filter(|ip| ip.is_ipv6() == ipv6)
+        .collect();
+    if addrs.is_empty() {
+        bail!(
+            "no {} address for {host}",
+            if ipv6 { "IPv6" } else { "IPv4" }
+        );
+    }
+    Ok(addrs)
 }
 
 /// TXT records returned from [`DnsResolver::lookup_txt`]
@@ -397,6 +458,30 @@ pub(crate) mod tests {
     use tracing_test::traced_test;
 
     use super::*;
+
+    #[tokio::test]
+    #[traced_test]
+    async fn system_addr_lookup_returns_only_the_asked_family() {
+        let resolver = DnsResolver {
+            addr_lookup: AddrLookup::System,
+            ..DnsResolver::with_nameserver("127.0.0.1:1".parse().unwrap())
+        };
+        // The nameserver above answers nothing, so an answer proves the
+        // operating system's resolver was used.
+        let v4: Vec<_> = resolver
+            .lookup_ipv4("localhost", Duration::from_secs(5))
+            .await
+            .unwrap()
+            .collect();
+        assert!(v4.contains(&IpAddr::from([127, 0, 0, 1])), "{v4:?}");
+        assert!(v4.iter().all(IpAddr::is_ipv4), "{v4:?}");
+
+        let url: Url = "https://127.0.0.1./".parse().unwrap();
+        assert!(resolver
+            .resolve_host(&url, false, Duration::from_secs(5))
+            .await
+            .is_ok());
+    }
 
     #[tokio::test]
     #[traced_test]
