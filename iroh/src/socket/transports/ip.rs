@@ -338,12 +338,15 @@ impl IpSender {
 
         match res {
             Poll::Ready(Ok(res)) => {
+                let datagrams = transmit.datagram_count() as u64;
                 match dst {
                     SocketAddr::V4(_) => {
                         self.metrics.send_ipv4.inc_by(total_bytes);
+                        self.metrics.send_datagrams_ipv4.inc_by(datagrams);
                     }
                     SocketAddr::V6(_) => {
                         self.metrics.send_ipv6.inc_by(total_bytes);
+                        self.metrics.send_datagrams_ipv6.inc_by(datagrams);
                     }
                 }
                 Poll::Ready(Ok(res))

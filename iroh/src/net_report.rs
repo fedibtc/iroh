@@ -228,6 +228,65 @@ struct QadConn {
     conn: noq::Connection,
     observer: Watchable<Option<QadProbeReport>>,
     _handle: AbortOnDropHandle<Option<()>>,
+    _traffic: Arc<QadTraffic>,
+}
+
+/// How often a kept QAD connection's traffic is added to the metrics.
+#[cfg(not(wasm_browser))]
+const QAD_TRAFFIC_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Adds a QAD connection's UDP traffic to the net_report metrics.
+///
+/// The connection's own statistics are read at every flush and when the last
+/// handle drops, so a probe that is cancelled or loses the race to another
+/// relay is counted as well as the connection that is kept.
+#[cfg(not(wasm_browser))]
+#[derive(Debug)]
+struct QadTraffic {
+    conn: noq::Connection,
+    metrics: Arc<Metrics>,
+    /// `(sent bytes, received bytes, sent datagrams, received datagrams)`
+    /// already added to the metrics.
+    recorded: std::sync::Mutex<[u64; 4]>,
+}
+
+#[cfg(not(wasm_browser))]
+impl QadTraffic {
+    fn new(conn: noq::Connection, metrics: Arc<Metrics>) -> Self {
+        Self {
+            conn,
+            metrics,
+            recorded: std::sync::Mutex::new([0; 4]),
+        }
+    }
+
+    fn flush(&self) {
+        let stats = self.conn.stats();
+        let now = [
+            stats.udp_tx.bytes,
+            stats.udp_rx.bytes,
+            stats.udp_tx.datagrams,
+            stats.udp_rx.datagrams,
+        ];
+        let mut recorded = self.recorded.lock().expect("poisoned");
+        let counters = [
+            &self.metrics.qad_send_bytes,
+            &self.metrics.qad_recv_bytes,
+            &self.metrics.qad_send_datagrams,
+            &self.metrics.qad_recv_datagrams,
+        ];
+        for ((counter, now), recorded) in counters.into_iter().zip(now).zip(recorded.iter_mut()) {
+            counter.inc_by(now.saturating_sub(*recorded));
+            *recorded = (*recorded).max(now);
+        }
+    }
+}
+
+#[cfg(not(wasm_browser))]
+impl Drop for QadTraffic {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
 
 #[derive(Debug)]
@@ -506,6 +565,7 @@ impl Client {
             if if_state.have_v4 && needs_v4_probe {
                 trace!(?relay.url, "v4 QAD probe starting");
                 let relay = relay.clone();
+                let metrics = self.metrics.clone();
                 let dns_resolver = self.socket_state.dns_resolver.clone();
                 let quic_client = quic_client.clone();
                 let relay_url = relay.url.clone();
@@ -515,7 +575,7 @@ impl Client {
                         .child_token()
                         .run_until_cancelled_owned(time::timeout(
                             PROBES_TIMEOUT,
-                            run_probe_v4(relay, quic_client, dns_resolver, inner_token),
+                            run_probe_v4(relay, quic_client, dns_resolver, metrics, inner_token),
                         ))
                         .instrument(info_span!("QADv4", %relay_url)),
                 );
@@ -523,6 +583,7 @@ impl Client {
             if if_state.have_v6 && needs_v6_probe {
                 trace!(?relay.url, "v6 QAD probe starting");
                 let relay = relay.clone();
+                let metrics = self.metrics.clone();
                 let dns_resolver = self.socket_state.dns_resolver.clone();
                 let quic_client = quic_client.clone();
                 let relay_url = relay.url.clone();
@@ -532,7 +593,7 @@ impl Client {
                         .child_token()
                         .run_until_cancelled_owned(time::timeout(
                             PROBES_TIMEOUT,
-                            run_probe_v6(relay, quic_client, dns_resolver, inner_token),
+                            run_probe_v6(relay, quic_client, dns_resolver, metrics, inner_token),
                         ))
                         .instrument(info_span!("QADv6", %relay_url)),
                 );
@@ -827,6 +888,7 @@ async fn run_probe_v4(
     relay: Arc<RelayConfig>,
     quic_client: QuicClient,
     dns_resolver: DnsResolver,
+    metrics: Arc<Metrics>,
     shutdown_token: CancellationToken,
 ) -> n0_error::Result<(QadProbeReport, QadConn), QadProbeError> {
     use noq_proto::PathId;
@@ -841,6 +903,7 @@ async fn run_probe_v4(
         .create_conn(relay_addr.into(), &host)
         .await
         .map_err(|source| e!(QadProbeError::Quic { source }))?;
+    let traffic = Arc::new(QadTraffic::new(conn.clone(), metrics));
 
     let mut watcher = conn.observed_external_addr();
 
@@ -860,8 +923,24 @@ async fn run_probe_v4(
     let handle = task::spawn(shutdown_token.run_until_cancelled_owned({
         let conn = conn.clone();
         let observer = observer.clone();
+        // Weak, so the last [`QadConn`] handle drops the traffic and counts
+        // it at once instead of when the aborted task is next polled.
+        let traffic = Arc::downgrade(&traffic);
         async move {
-            while let Some(val) = watcher.next().await {
+            let mut flush = time::interval(QAD_TRAFFIC_FLUSH_INTERVAL);
+            loop {
+                let val = tokio::select! {
+                    val = watcher.next() => val,
+                    _ = flush.tick() => {
+                        if let Some(traffic) = traffic.upgrade() {
+                            traffic.flush();
+                        }
+                        continue;
+                    }
+                };
+                let Some(val) = val else {
+                    break;
+                };
                 // if we've sent to an ipv4 address, but received an observed address
                 // that is ivp6 then the address is an [IPv4-Mapped IPv6 Addresses](https://doc.rust-lang.org/beta/std/net/struct.Ipv6Addr.html#ipv4-mapped-ipv6-addresses)
                 let val = SocketAddr::new(val.ip().to_canonical(), val.port());
@@ -884,6 +963,7 @@ async fn run_probe_v4(
             conn,
             observer,
             _handle: handle,
+            _traffic: traffic,
         },
     ))
 }
@@ -893,6 +973,7 @@ async fn run_probe_v6(
     relay: Arc<RelayConfig>,
     quic_client: QuicClient,
     dns_resolver: DnsResolver,
+    metrics: Arc<Metrics>,
     shutdown_token: CancellationToken,
 ) -> n0_error::Result<(QadProbeReport, QadConn), QadProbeError> {
     use noq_proto::PathId;
@@ -907,6 +988,7 @@ async fn run_probe_v6(
         .create_conn(relay_addr.into(), &host)
         .await
         .map_err(|source| e!(QadProbeError::Quic { source }))?;
+    let traffic = Arc::new(QadTraffic::new(conn.clone(), metrics));
 
     let mut watcher = conn.observed_external_addr();
 
@@ -926,8 +1008,24 @@ async fn run_probe_v6(
     let handle = task::spawn(shutdown_token.run_until_cancelled_owned({
         let observer = observer.clone();
         let conn = conn.clone();
+        // Weak, so the last [`QadConn`] handle drops the traffic and counts
+        // it at once instead of when the aborted task is next polled.
+        let traffic = Arc::downgrade(&traffic);
         async move {
-            while let Some(val) = watcher.next().await {
+            let mut flush = time::interval(QAD_TRAFFIC_FLUSH_INTERVAL);
+            loop {
+                let val = tokio::select! {
+                    val = watcher.next() => val,
+                    _ = flush.tick() => {
+                        if let Some(traffic) = traffic.upgrade() {
+                            traffic.flush();
+                        }
+                        continue;
+                    }
+                };
+                let Some(val) = val else {
+                    break;
+                };
                 // if we've sent to an ipv4 address, but received an observed address
                 // that is ivp6 then the address is an [IPv4-Mapped IPv6 Addresses](https://doc.rust-lang.org/beta/std/net/struct.Ipv6Addr.html#ipv4-mapped-ipv6-addresses)
                 let val = SocketAddr::new(val.ip().to_canonical(), val.port());
@@ -950,6 +1048,7 @@ async fn run_probe_v6(
             conn,
             observer,
             _handle: handle,
+            _traffic: traffic,
         },
     ))
 }
@@ -1086,6 +1185,7 @@ mod tests {
                 Arc::new(relay),
                 client,
                 DnsResolver::new(),
+                Arc::new(Metrics::default()),
                 shutdown.clone(),
             )
             .await
