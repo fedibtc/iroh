@@ -106,6 +106,8 @@ parse-size = { version = "=1.0.0", optional = true } # pinned version to avoid b
 
 # non-wasm-in-browser dependencies
 [target.'cfg(not(all(target_family = "wasm", target_os = "unknown")))'.dependencies]
+# aws-lc-rs provides the post-quantum key exchange for iroh connections.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 hickory-resolver = "0.25.1"
 igd-next = { version = "0.16", features = ["aio_tokio"] }
 netdev = { version = "0.31.0" }
