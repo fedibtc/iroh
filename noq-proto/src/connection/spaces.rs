@@ -1194,6 +1194,11 @@ impl PendingAcks {
         self.immediate_ack_required && !self.ranges.is_empty()
     }
 
+    /// Whether ACK-eliciting packets are waiting for an ACK that is not due yet
+    pub(super) fn can_piggyback(&self) -> bool {
+        self.ack_eliciting_since_last_ack_sent > 0 && !self.ranges.is_empty()
+    }
+
     /// Returns the delay since the packet with the largest packet number was received
     pub(super) fn ack_delay(&self, now: Instant) -> Duration {
         self.largest_packet

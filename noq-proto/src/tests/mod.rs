@@ -3637,6 +3637,52 @@ fn ack_frequency_ack_delayed_from_first_of_flight() {
     );
 }
 
+/// Verify that an ACK that is not due yet rides on the next packet that carries stream data
+#[test]
+fn ack_frequency_ack_rides_on_stream_data() {
+    let _guard = subscribe();
+    let (mut pair, client_ch, server_ch) = setup_ack_frequency_test(Duration::from_millis(200));
+
+    // Client sends a ping
+    pair.client_conn_mut(client_ch).ping();
+    pair.drive_client();
+
+    // Server: receive the ping, send no ACK, as none is due for 200 ms
+    pair.time += pair.routes.as_basic().latency;
+    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    pair.drive_server();
+    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    assert_eq!(
+        server_stats_after.frame_rx.ping - server_stats_before.frame_rx.ping,
+        1
+    );
+    assert_eq!(
+        server_stats_after.frame_tx.acks - server_stats_before.frame_tx.acks,
+        0
+    );
+
+    // Server: 20 ms later, send stream data, with the ACK in the same packet
+    pair.time += Duration::from_millis(20);
+    let s = pair.server_streams(server_ch).open(Dir::Uni).unwrap();
+    pair.server_send(server_ch, s).write(b"unit").unwrap();
+    pair.server_send(server_ch, s).finish().unwrap();
+    let server_stats_before = pair.server_conn_mut(server_ch).stats();
+    pair.drive_server();
+    let server_stats_after = pair.server_conn_mut(server_ch).stats();
+    assert_eq!(
+        server_stats_after.frame_tx.stream - server_stats_before.frame_tx.stream,
+        1
+    );
+    assert_eq!(
+        server_stats_after.frame_tx.acks - server_stats_before.frame_tx.acks,
+        1
+    );
+    assert_eq!(
+        server_stats_after.udp_tx.datagrams - server_stats_before.udp_tx.datagrams,
+        1
+    );
+}
+
 #[test]
 fn ack_frequency_ack_sent_after_max_ack_delay() {
     let _guard = subscribe();
@@ -3833,7 +3879,7 @@ fn ack_frequency_ack_sent_after_reordered_packets_above_threshold() {
 }
 
 #[test]
-fn ack_frequency_update_max_delay() {
+fn ack_frequency_max_delay_ignores_rtt() {
     let _guard = subscribe();
     let (mut pair, client_ch, server_ch) = setup_ack_frequency_test(Duration::from_millis(200));
 
@@ -3866,13 +3912,14 @@ fn ack_frequency_update_max_delay() {
     pair.client_conn_mut(client_ch).ping();
     pair.drive();
 
-    // ACK frequency updated
-    assert!(
+    // The configured delay is requested as is, whatever the RTT, so there is
+    // nothing to update
+    assert_eq!(
         pair.server_conn_mut(server_ch)
             .stats()
             .frame_rx
-            .ack_frequency
-            >= 2
+            .ack_frequency,
+        1
     );
 }
 

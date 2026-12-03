@@ -6588,6 +6588,56 @@ impl Connection {
             self.streams
                 .write_stream_frames(builder, self.config.send_fairness, stats);
         }
+
+        // ACKs that are not due yet ride on a packet that carries stream data
+        // anyway, if it has room for them, so that a peer which sends about as
+        // often as it receives rarely needs an ACK-only packet.
+        if !builder.sent_frames().stream_frames.is_empty()
+            && !scheduling_info.is_abandoned
+            && scheduling_info.may_send_data
+            && space_id == SpaceId::Data
+            && space_has_keys
+        {
+            let space = &mut self.spaces[space_id];
+            let ack_paths = space
+                .number_spaces
+                .iter()
+                .filter(|(_, pns)| pns.pending_acks.can_piggyback())
+                .map(|(&path_id, _)| path_id)
+                .collect::<Vec<_>>();
+            for ack_path in ack_paths {
+                let pns = space.for_path(ack_path);
+                let ecn = self.receiving_ecn.then_some(&pns.ecn_counters);
+                let ranges = pns.pending_acks.ranges();
+                // The delay is written last and takes at most 8 bytes.
+                let mut probe = Vec::new();
+                if is_multipath_negotiated {
+                    crate::coding::Encodable::encode(
+                        &frame::PathAck::encoder(ack_path, 0, ranges, ecn),
+                        &mut probe,
+                    );
+                } else {
+                    crate::coding::Encodable::encode(
+                        &frame::Ack::encoder(0, ranges, ecn),
+                        &mut probe,
+                    );
+                }
+                if probe.len() + 8 > builder.frame_space_remaining() {
+                    break;
+                }
+                Self::populate_acks(
+                    now,
+                    self.receiving_ecn,
+                    ack_path,
+                    space_id,
+                    space,
+                    is_multipath_negotiated,
+                    builder,
+                    stats,
+                    space_has_keys,
+                );
+            }
+        }
     }
 
     /// Write pending ACKs into a buffer

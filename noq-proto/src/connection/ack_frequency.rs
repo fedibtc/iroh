@@ -41,13 +41,17 @@ impl AckFrequencyState {
         config: &AckFrequencyConfig,
         peer_params: &TransportParameters,
     ) -> Duration {
-        // Use the peer's max_ack_delay if no custom max_ack_delay was provided in the config
         let min_ack_delay =
             Duration::from_micros(peer_params.min_ack_delay.map_or(0, |x| x.into()));
-        config
-            .max_ack_delay
-            .unwrap_or(self.peer_max_ack_delay)
-            .clamp(min_ack_delay, rtt.max(MIN_AUTOMATIC_ACK_DELAY))
+        match config.max_ack_delay {
+            // An application that sends data at a steady pace can ask for a
+            // delay longer than the round trip time, so that ACKs ride on its
+            // next packet; so an explicit delay is not capped at it.
+            Some(max_ack_delay) => max_ack_delay.max(min_ack_delay),
+            None => self
+                .peer_max_ack_delay
+                .clamp(min_ack_delay, rtt.max(MIN_AUTOMATIC_ACK_DELAY)),
+        }
     }
 
     /// Returns the `max_ack_delay` for the purposes of calculating the PTO
