@@ -7,6 +7,10 @@ members = [
   "iroh/bench",
   "iroh-relay",
 ]
+# Fedi: noq-proto 1.4.0 as published, plus Fedi patches. It keeps its own
+# lockfile, and consumers take it with
+# `[patch.crates-io] noq-proto = { git = "https://github.com/fedibtc/iroh", rev = "..." }`.
+exclude = ["noq-proto"]
 resolver = "2"
 
 [profile.release]
@@ -58,3 +62,7 @@ trait_method_marked_deprecated = { required-update = "minor" }
 type_associated_const_marked_deprecated = { required-update = "minor" }
 type_marked_deprecated = { required-update = "minor" }
 type_method_marked_deprecated = { required-update = "minor" }
+
+# Fedi: build iroh against the vendored noq-proto, as consumers do.
+[patch.crates-io]
+noq-proto = { path = "noq-proto" }
