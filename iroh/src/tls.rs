@@ -29,6 +29,32 @@ mod verifier;
 /// I think 150KB is an acceptable default upper limit for such a cache.
 const MAX_TLS_TICKETS: usize = 8 * 32;
 
+/// The rustls provider for iroh connections.
+///
+/// Outside browsers it is aws-lc-rs with the hybrid post-quantum key exchange
+/// `X25519MLKEM768` first, so traffic recorded today cannot be decrypted later
+/// with a quantum computer. Peers without ML-KEM negotiate `X25519` from the
+/// same `ClientHello`. Browsers keep ring, since aws-lc-rs does not build for
+/// them.
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[cfg(not(wasm_browser))]
+    {
+        use rustls::crypto::aws_lc_rs::{self, kx_group};
+
+        Arc::new(rustls::crypto::CryptoProvider {
+            kx_groups: vec![
+                kx_group::X25519MLKEM768,
+                kx_group::X25519,
+                kx_group::SECP256R1,
+                kx_group::SECP384R1,
+            ],
+            ..aws_lc_rs::default_provider()
+        })
+    }
+    #[cfg(wasm_browser)]
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// TLS Authentication mechanism
 #[derive(Default, Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) enum Authentication {
@@ -83,14 +109,22 @@ impl TlsConfig {
         alpn_protocols: Vec<Vec<u8>>,
         keylog: bool,
     ) -> QuicClientConfig {
-        let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(verifier::PROTOCOL_VERSIONS)
-        .expect("version supported by ring")
-        .dangerous()
-        .with_custom_certificate_verifier(self.server_verifier.clone())
-        .with_client_cert_resolver(self.cert_resolver.clone());
+        self.rustls_client_config(alpn_protocols, keylog)
+            .try_into()
+            .expect("expected to have a TLS1.3-compatible crypto provider set (hardcoded)")
+    }
+
+    fn rustls_client_config(
+        &self,
+        alpn_protocols: Vec<Vec<u8>>,
+        keylog: bool,
+    ) -> rustls::ClientConfig {
+        let mut crypto = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(verifier::PROTOCOL_VERSIONS)
+            .expect("version supported by the provider")
+            .dangerous()
+            .with_custom_certificate_verifier(self.server_verifier.clone())
+            .with_client_cert_resolver(self.cert_resolver.clone());
         crypto.alpn_protocols = alpn_protocols;
 
         // TODO: enable/disable 0-RTT/storing tickets
@@ -103,8 +137,6 @@ impl TlsConfig {
         }
 
         crypto
-            .try_into()
-            .expect("expected to have a TLS1.3-compatible crypto provider set (hardcoded)")
     }
 
     /// Create a TLS server configuration.
@@ -117,13 +149,21 @@ impl TlsConfig {
         alpn_protocols: Vec<Vec<u8>>,
         keylog: bool,
     ) -> QuicServerConfig {
-        let mut crypto = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(verifier::PROTOCOL_VERSIONS)
-        .expect("fixed config")
-        .with_client_cert_verifier(self.client_verifier.clone())
-        .with_cert_resolver(self.cert_resolver.clone());
+        self.rustls_server_config(alpn_protocols, keylog)
+            .try_into()
+            .expect("expected to have a TLS1.3-compatible crypto provider set (hardcoded)")
+    }
+
+    fn rustls_server_config(
+        &self,
+        alpn_protocols: Vec<Vec<u8>>,
+        keylog: bool,
+    ) -> rustls::ServerConfig {
+        let mut crypto = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_protocol_versions(verifier::PROTOCOL_VERSIONS)
+            .expect("fixed config")
+            .with_client_cert_verifier(self.client_verifier.clone())
+            .with_cert_resolver(self.cert_resolver.clone());
         crypto.alpn_protocols = alpn_protocols;
         if keylog {
             warn!("enabling SSLKEYLOGFILE for TLS pre-master keys");
@@ -135,7 +175,111 @@ impl TlsConfig {
         crypto.max_early_data_size = u32::MAX;
 
         crypto
-            .try_into()
-            .expect("expected to have a TLS1.3-compatible crypto provider set (hardcoded)")
+    }
+}
+
+#[cfg(all(test, not(wasm_browser)))]
+mod tests {
+    use std::sync::Arc;
+
+    use iroh_base::SecretKey;
+    use rustls::{pki_types::ServerName, ClientConnection, NamedGroup, ServerConnection};
+
+    use super::{name, verifier, Authentication, TlsConfig};
+
+    const ALPN: &[u8] = b"test";
+
+    /// Runs a TLS handshake in memory and returns the key exchange group that
+    /// both sides agreed on.
+    fn negotiated_group(client: rustls::ClientConfig, server: rustls::ServerConfig) -> NamedGroup {
+        let server_name =
+            ServerName::try_from(name::encode(server_key().public())).expect("valid server name");
+        let mut client = ClientConnection::new(Arc::new(client), server_name).expect("client");
+        let mut server = ServerConnection::new(Arc::new(server)).expect("server");
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut buf = Vec::new();
+            client.write_tls(&mut buf).expect("client writes");
+            server.read_tls(&mut buf.as_slice()).expect("server reads");
+            server.process_new_packets().expect("server handshake");
+            let mut buf = Vec::new();
+            server.write_tls(&mut buf).expect("server writes");
+            client.read_tls(&mut buf.as_slice()).expect("client reads");
+            client.process_new_packets().expect("client handshake");
+        }
+        let client_group = client
+            .negotiated_key_exchange_group()
+            .expect("group")
+            .name();
+        let server_group = server
+            .negotiated_key_exchange_group()
+            .expect("group")
+            .name();
+        assert_eq!(client_group, server_group);
+        client_group
+    }
+
+    fn server_key() -> SecretKey {
+        SecretKey::from_bytes(&[1; 32])
+    }
+
+    fn client_tls() -> TlsConfig {
+        TlsConfig::new(
+            Authentication::RawPublicKey,
+            SecretKey::from_bytes(&[2; 32]),
+        )
+    }
+
+    fn server_tls() -> TlsConfig {
+        TlsConfig::new(Authentication::RawPublicKey, server_key())
+    }
+
+    /// The client config of releases before the post-quantum key exchange.
+    fn ring_client_config(tls: &TlsConfig) -> rustls::ClientConfig {
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(verifier::PROTOCOL_VERSIONS)
+        .expect("version supported by ring")
+        .dangerous()
+        .with_custom_certificate_verifier(tls.server_verifier.clone())
+        .with_client_cert_resolver(tls.cert_resolver.clone());
+        config.alpn_protocols = vec![ALPN.to_vec()];
+        config
+    }
+
+    /// The server config of releases before the post-quantum key exchange.
+    fn ring_server_config(tls: &TlsConfig) -> rustls::ServerConfig {
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(verifier::PROTOCOL_VERSIONS)
+        .expect("version supported by ring")
+        .with_client_cert_verifier(tls.client_verifier.clone())
+        .with_cert_resolver(tls.cert_resolver.clone());
+        config.alpn_protocols = vec![ALPN.to_vec()];
+        config
+    }
+
+    #[test]
+    fn current_peers_agree_on_post_quantum_key_exchange() {
+        let group = negotiated_group(
+            client_tls().rustls_client_config(vec![ALPN.to_vec()], false),
+            server_tls().rustls_server_config(vec![ALPN.to_vec()], false),
+        );
+        assert_eq!(group, NamedGroup::X25519MLKEM768);
+    }
+
+    #[test]
+    fn older_peers_fall_back_to_x25519() {
+        let old_server = negotiated_group(
+            client_tls().rustls_client_config(vec![ALPN.to_vec()], false),
+            ring_server_config(&server_tls()),
+        );
+        assert_eq!(old_server, NamedGroup::X25519);
+        let old_client = negotiated_group(
+            ring_client_config(&client_tls()),
+            server_tls().rustls_server_config(vec![ALPN.to_vec()], false),
+        );
+        assert_eq!(old_client, NamedGroup::X25519);
     }
 }
