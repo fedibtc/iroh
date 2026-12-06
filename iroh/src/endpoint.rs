@@ -616,6 +616,21 @@ impl Endpoint {
         Ok(ep)
     }
 
+    /// Creates a [`ServerConfig`] with this endpoint's TLS identity, the given
+    /// ALPN protocols and the given transport config.
+    ///
+    /// Pass it to [`Incoming::accept_with`] to accept one connection with a
+    /// transport config other than the one the endpoint was built with.
+    pub fn create_server_config(
+        &self,
+        alpn_protocols: Vec<Vec<u8>>,
+        transport_config: Arc<TransportConfig>,
+    ) -> ServerConfig {
+        let mut server_config = self.static_config.create_server_config(alpn_protocols);
+        server_config.transport_config(transport_config);
+        server_config
+    }
+
     /// Sets the list of accepted ALPN protocols.
     ///
     /// This will only affect new incoming connections.
