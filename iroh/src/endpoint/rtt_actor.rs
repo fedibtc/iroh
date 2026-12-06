@@ -10,7 +10,15 @@ use n0_future::{
 use tokio::sync::mpsc;
 use tracing::{debug, info_span, Instrument};
 
+use n0_future::time::{self, Duration, Interval, MissedTickBehavior};
+
 use crate::{magicsock::ConnectionType, metrics::MagicsockMetrics, watchable::WatcherStream};
+
+/// How often the actor checks whether a connection it watches is gone.
+///
+/// Nothing else wakes the actor for a connection whose path stopped changing, and its
+/// weak handle keeps the connection's allocation until the actor drops it.
+const LIVENESS_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub(super) struct RttHandle {
@@ -24,6 +32,7 @@ impl RttHandle {
         let mut actor = RttActor {
             connection_events: Default::default(),
             metrics,
+            liveness_check_interval: LIVENESS_CHECK_INTERVAL,
         };
         let (msg_tx, msg_rx) = mpsc::channel(16);
         let handle = task::spawn(
@@ -63,6 +72,8 @@ struct RttActor {
     #[debug("MergeUnbounded<WatcherStream<ConnectionType>>")]
     connection_events: MergeUnbounded<MappedStream>,
     metrics: Arc<MagicsockMetrics>,
+    /// [`LIVENESS_CHECK_INTERVAL`], shorter in tests.
+    liveness_check_interval: Duration,
 }
 
 #[derive(Debug)]
@@ -74,6 +85,9 @@ struct MappedStream {
     /// This an indiciator of whether this connection was direct before.
     /// This helps establish metrics on number of connections that became direct.
     was_direct_before: bool,
+    /// Wakes the stream to end it once the connection is gone, which drops the weak
+    /// handle and with it the connection's allocation.
+    liveness_check: Interval,
 }
 
 struct ConnectionEvent {
@@ -93,6 +107,11 @@ impl Stream for MappedStream {
         mut self: Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
+        while self.liveness_check.poll_tick(cx).is_ready() {
+            if !self.connection.is_alive() {
+                return Poll::Ready(None);
+            }
+        }
         match Pin::new(&mut self.stream).poll_next(cx) {
             Poll::Ready(Some(new_conn_type)) => {
                 let mut became_direct = false;
@@ -160,12 +179,91 @@ impl RttActor {
         conn_type_changes: WatcherStream<ConnectionType>,
         node_id: NodeId,
     ) {
+        let mut liveness_check = time::interval(self.liveness_check_interval);
+        liveness_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
         self.connection_events.push(MappedStream {
             stream: conn_type_changes,
             connection,
             node_id,
             was_direct_before: false,
+            liveness_check,
         });
         self.metrics.connection_handshake_success.inc();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use testresult::TestResult;
+
+    use super::*;
+    use crate::{endpoint::Endpoint, RelayMode};
+
+    const TEST_ALPN: &[u8] = b"n0/iroh/test/rtt-actor";
+
+    /// Regression test: the actor must forget a connection once it is gone.
+    ///
+    /// The actor keeps a weak handle to every connection it is told about, until the
+    /// remote's connection type watcher ends. That watcher lives as long as the remote is
+    /// known to the endpoint, so for a remote that is dialed again and again the handles
+    /// accumulated, and each weak handle kept the allocation of its closed connection:
+    /// memory grew with every handshake.
+    #[tokio::test]
+    async fn test_actor_forgets_closed_connections() -> TestResult {
+        let server = Endpoint::builder()
+            .relay_mode(RelayMode::Disabled)
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind()
+            .await?;
+        let client = Endpoint::builder()
+            .relay_mode(RelayMode::Disabled)
+            .bind()
+            .await?;
+        let accept = task::spawn({
+            let server = server.clone();
+            async move {
+                while let Some(incoming) = server.accept().await {
+                    if let Ok(connecting) = incoming.accept() {
+                        if let Ok(conn) = connecting.await {
+                            task::spawn(async move { conn.closed().await });
+                        }
+                    }
+                }
+            }
+        });
+        let mut actor = test_actor();
+        let addr = server.node_addr().await?;
+        for _ in 0..4 {
+            let conn = client.connect(addr.clone(), TEST_ALPN).await?;
+            actor.handle_new_connection(
+                conn.inner.weak_handle(),
+                client.conn_type(addr.node_id)?.stream(),
+                addr.node_id,
+            );
+            conn.close(0u32.into(), b"done");
+        }
+
+        // The remote stays known, so only a closed connection can end its stream.
+        time::timeout(Duration::from_secs(10), async {
+            while !actor.connection_events.is_empty() {
+                let _ =
+                    time::timeout(Duration::from_millis(100), actor.connection_events.next()).await;
+            }
+        })
+        .await
+        .map_err(|_| "the actor kept closed connections")?;
+
+        accept.abort();
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+
+    fn test_actor() -> RttActor {
+        RttActor {
+            connection_events: Default::default(),
+            metrics: Default::default(),
+            liveness_check_interval: Duration::from_millis(50),
+        }
     }
 }
