@@ -1,6 +1,8 @@
 [bans]
 multiple-versions = "allow"
-deny = ["aws-lc", "aws-lc-rs", "aws-lc-sys", "native-tls", "openssl"]
+# aws-lc-rs and aws-lc-sys are banned upstream. This fork allows them because
+# ring has no ML-KEM, which the post-quantum key exchange in iroh/src/tls.rs needs.
+deny = ["aws-lc", "native-tls", "openssl"]
 
 [licenses]
 allow = [
