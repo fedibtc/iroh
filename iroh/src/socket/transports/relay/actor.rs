@@ -179,7 +179,7 @@ struct ActiveRelayActor {
 /// See [`ActiveRelayActor::endpoints_present`]. Only locked for single operations on the set.
 type EndpointsPresent = Arc<Mutex<BTreeSet<EndpointId>>>;
 
-#[derive(Debug)]
+#[derive(Debug, strum::IntoStaticStr)]
 enum ActiveRelayMessage {
     /// Triggers a connection check to the relay server.
     ///
@@ -1584,6 +1584,7 @@ impl RelayActor {
         // Not the whole URL, which can contain credentials.
         let relay = url.host_str().unwrap_or_default();
         warn!(%relay, "Relay actor did not answer for {ACTOR_CHECK_TIMEOUT:?}, replacing it");
+        self.config.metrics.relay_actors_replaced.inc();
         self.config.my_relay.stop_actor(&unresponsive.stop_token);
         unresponsive.task.abort();
         self.active_relays.remove(&url);
@@ -1665,7 +1666,9 @@ impl ActiveRelayHandle {
     /// [`RelayActor::check_active_relays`] repeats [`ActiveRelayMessage::SetHomeRelay`].
     fn try_send(&self, msg: ActiveRelayMessage) {
         if let Err(mpsc::error::TrySendError::Full(msg)) = self.inbox_addr.try_send(msg) {
-            debug!(?msg, "Dropped message: ActiveRelayActor inbox full.");
+            // Not the whole message, which can contain the local IP addresses.
+            let kind: &'static str = msg.into();
+            debug!(kind, "Dropped message: ActiveRelayActor inbox full.");
         }
     }
 
@@ -2911,6 +2914,7 @@ mod tests {
 
         let (mut actor, mut recv_rx) = new_relay_actor();
         let my_relay = actor.config.my_relay.clone();
+        let metrics = actor.config.metrics.clone();
         let home_report = Report {
             preferred_relay: Some(home_url.clone()),
             ..Default::default()
@@ -2970,6 +2974,7 @@ mod tests {
             .std_context("hung relay does not work again")?;
         send_recv_echo_within(deadline, via_other, &send_tx, &mut recv_rx).await?;
         assert!(my_relay.get().is_some_and(|status| status.is_connected()));
+        assert_eq!(metrics.relay_actors_replaced.get(), 1);
         Ok(())
     }
 
@@ -3032,6 +3037,25 @@ mod tests {
         Ok(())
     }
 
+    /// The log of a dropped message names its kind but not the local IP addresses in it.
+    #[tokio::test]
+    #[traced_test]
+    async fn dropped_message_is_logged_without_addresses() {
+        let (mut actor, _recv_rx) = new_relay_actor();
+        let handle = actor.active_relay_handle("https://relay.invalid".parse().unwrap());
+        // The actor does not run before the first await.
+        while handle
+            .inbox_addr
+            .try_send(ActiveRelayMessage::SetHomeRelay(false))
+            .is_ok()
+        {}
+        let local_ips = vec![Ipv4Addr::new(192, 0, 2, 77).into()];
+        handle.try_send(ActiveRelayMessage::CheckConnection { local_ips });
+        assert!(logs_contain("inbox full"));
+        assert!(logs_contain("CheckConnection"));
+        assert!(!logs_contain("192.0.2.77"));
+    }
+
     /// Aborting a task that blocks its thread takes effect only once it unblocks, and until
     /// then it runs on: here it reports its connection as lost after the new one works.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3052,7 +3076,13 @@ mod tests {
         old.inbox_addr.send(block).await.ok();
         tokio::time::sleep(Duration::from_millis(100)).await;
 
+        let metrics = actor.config.metrics.clone();
+        assert_eq!(metrics.relay_actors_replaced.get(), 0);
         actor.replace_active_relay(url.clone(), old.clone());
+        assert_eq!(metrics.relay_actors_replaced.get(), 1);
+        // A second check that failed for the same actor replaces nothing.
+        actor.replace_active_relay(url.clone(), old.clone());
+        assert_eq!(metrics.relay_actors_replaced.get(), 1);
         wait_connected(&actor.active_relay_handle(url)).await?;
         assert!(my_relay.get().is_some_and(|status| status.is_connected()));
         assert!(!old.inbox_addr.is_closed(), "old task ended too early");

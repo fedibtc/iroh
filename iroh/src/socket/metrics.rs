@@ -72,6 +72,10 @@ pub struct Metrics {
     /// connections and not how often the relay reported the problem. Relate it to
     /// [`Self::relay_conns_success`] to see how many connections were affected.
     pub relay_conns_ratelimited: Counter,
+    /// Number of relay connection actors that were replaced because they stopped answering.
+    ///
+    /// Any increment means that a task hung.
+    pub relay_actors_replaced: Counter,
 
     /*
      * Holepunching metrics
