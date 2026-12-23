@@ -2525,6 +2525,7 @@ mod tests {
                 .expect("infallible"),
             metrics: metrics.clone(),
             relay_map: RelayMap::empty(),
+            min_protocol_version: crate::RelayProtocolVersion::OLDEST,
         };
         let cancel_token = CancellationToken::new();
         let actor = RelayActor::new(config, recv_tx, cancel_token.clone());
