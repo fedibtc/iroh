@@ -1,5 +1,6 @@
 use std::{
     io,
+    net::IpAddr,
     num::NonZeroU16,
     pin::Pin,
     sync::Arc,
@@ -265,12 +266,14 @@ impl RelayNetworkChangeSender {
     }
 
     /// Triggers an immediate health check on relay connections after a network change.
-    pub(super) fn check_connection_after_network_change(&self) {
-        self.send_relay_actor(RelayActorMessage::CheckConnectionAfterNetworkChange);
+    ///
+    /// `local_ips` are the current local IP addresses.
+    pub(super) fn check_connection_after_network_change(&self, local_ips: Vec<IpAddr>) {
+        self.send_relay_actor(RelayActorMessage::CheckConnectionAfterNetworkChange { local_ips });
     }
 
-    pub(super) fn rebind(&self) -> io::Result<()> {
-        self.send_relay_actor(RelayActorMessage::MaybeCloseRelaysOnRebind);
+    pub(super) fn rebind(&self, local_ips: Vec<IpAddr>) -> io::Result<()> {
+        self.send_relay_actor(RelayActorMessage::MaybeCloseRelaysOnRebind { local_ips });
 
         Ok(())
     }

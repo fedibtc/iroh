@@ -507,14 +507,18 @@ impl NetworkChangeSender {
     /// Triggers an immediate relay connection health check after a network change.
     ///
     /// Uses RTT-based timeout for faster detection of broken connections.
-    pub(crate) fn check_relay_connection(&self) {
+    ///
+    /// `local_ips` are the current local IP addresses.
+    pub(crate) fn check_relay_connection(&self, local_ips: &[IpAddr]) {
         for relay in &self.relay {
-            relay.check_connection_after_network_change();
+            relay.check_connection_after_network_change(local_ips.to_vec());
         }
     }
 
     /// Rebinds underlying connections, if necessary.
-    pub(crate) fn rebind(&self) -> std::io::Result<()> {
+    ///
+    /// `local_ips` are the current local IP addresses.
+    pub(crate) fn rebind(&self, local_ips: &[IpAddr]) -> std::io::Result<()> {
         let mut res = Ok(());
 
         #[cfg(not(wasm_browser))]
@@ -526,7 +530,7 @@ impl NetworkChangeSender {
         }
 
         for transport in &self.relay {
-            if let Err(err) = transport.rebind() {
+            if let Err(err) = transport.rebind(local_ips.to_vec()) {
                 warn!("failed to rebind {:?}", err);
                 res = Err(err);
             }

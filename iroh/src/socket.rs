@@ -1678,10 +1678,27 @@ impl Actor {
         debug!(is_major, "link change detected");
 
         if is_major {
-            if let Err(err) = self.transports_network_change.rebind() {
+            // The relay transport gets the addresses from here: reading the interfaces again
+            // can block, and would hold up all relays.
+            #[cfg(not(wasm_browser))]
+            let local_ips: Vec<IpAddr> = self
+                .local_interfaces_watcher
+                .get()
+                .interfaces
+                .values()
+                .flat_map(|netif| netif.addrs())
+                .map(|ipnet| ipnet.addr())
+                .collect();
+            // In browsers, we don't have this information. This will do the right thing
+            // in the ActiveRelayActor, though.
+            #[cfg(wasm_browser)]
+            let local_ips: Vec<IpAddr> = Vec::new();
+
+            if let Err(err) = self.transports_network_change.rebind(&local_ips) {
                 warn!("failed to rebind transports: {err:?}");
             }
-            self.transports_network_change.check_relay_connection();
+            self.transports_network_change
+                .check_relay_connection(&local_ips);
 
             #[cfg(not(wasm_browser))]
             self.sock.dns_resolver.reset();
