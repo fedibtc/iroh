@@ -48,9 +48,11 @@ use iroh_relay::{
     },
 };
 use n0_error::{AnyError, e, stack_error};
+#[cfg(not(wasm_browser))]
+use n0_future::task::{self, AbortOnDropHandle};
 use n0_future::{
     FuturesUnorderedBounded, SinkExt, StreamExt,
-    task::{JoinError, JoinSet},
+    task::{AbortHandle, JoinError, JoinSet},
     time::{self, Duration, Instant, MissedTickBehavior},
 };
 use n0_watcher::Watchable;
@@ -100,6 +102,21 @@ const UNDELIVERABLE_DATAGRAM_TIMEOUT: Duration = Duration::from_secs(3);
 ///
 /// Must stay below the time the [`RelayActor`] waits for its [`ActiveRelayActor`]s to shut down.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long the [`RelayActor`] waits for one [`ActiveRelayActor`] to take or answer a request.
+///
+/// An actor that misses it is replaced, see [`RelayActor::replace_unresponsive`].
+const ACTOR_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Interval in which the [`RelayActor`] checks that every [`ActiveRelayActor`] still answers.
+///
+/// Nothing else finds a hung actor on a quiet endpoint: datagrams for it are dropped once its
+/// queue is full, and other requests are rare.
+const ACTOR_CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long the [`RelayActor`] waits for the state of the network interfaces.
+#[cfg(not(wasm_browser))]
+const READ_INTERFACES_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// An actor which handles the connection to a single relay server.
 ///
@@ -180,6 +197,9 @@ enum ActiveRelayMessage {
     GetLocalAddr(oneshot::Sender<Option<SocketAddr>>),
     #[cfg(test)]
     PingServer(oneshot::Sender<()>),
+    /// Makes a connected actor stop doing anything, without ending its task.
+    #[cfg(test)]
+    Hang,
 }
 
 /// Messages for the [`ActiveRelayActor`] which should never block.
@@ -427,6 +447,8 @@ impl ActiveRelayActor {
             ActiveRelayMessage::PingServer(sender) => {
                 drop(sender);
             }
+            #[cfg(test)]
+            ActiveRelayMessage::Hang => {}
         }
     }
 
@@ -687,6 +709,8 @@ impl ActiveRelayActor {
                             let fut = client_sink.send(ClientToRelayMsg::Ping(data));
                             self.run_sending(fut, &mut state, &mut client_stream).await?;
                         }
+                        #[cfg(test)]
+                        ActiveRelayMessage::Hang => std::future::pending().await,
                     }
                 }
                 count = self.relay_datagrams_send.recv_many(
@@ -986,6 +1010,9 @@ pub(super) struct RelayActor {
     /// The tasks for the [`ActiveRelayActor`]s in `active_relays` above.
     active_relay_tasks: JoinSet<()>,
     cancel_token: CancellationToken,
+    /// Reads the network interfaces, replaced in tests.
+    #[cfg(not(wasm_browser))]
+    read_interfaces: fn() -> n0_future::boxed::BoxFuture<interfaces::State>,
 }
 
 #[derive(Debug, Clone)]
@@ -1205,6 +1232,8 @@ impl RelayActor {
             active_relays: Default::default(),
             active_relay_tasks: JoinSet::new(),
             cancel_token,
+            #[cfg(not(wasm_browser))]
+            read_interfaces: || Box::pin(interfaces::State::new()),
         }
     }
 
@@ -1213,6 +1242,9 @@ impl RelayActor {
         mut receiver: mpsc::Receiver<RelayActorMessage>,
         mut datagram_send_channel: RelaySendReceiver,
     ) {
+        let mut check_interval = time::interval(ACTOR_CHECK_INTERVAL);
+        check_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
         loop {
             tokio::select! {
                 biased;
@@ -1231,6 +1263,10 @@ impl RelayActor {
                     };
                     let cancel_token = self.cancel_token.child_token();
                     cancel_token.run_until_cancelled(self.handle_msg(msg)).await;
+                }
+                _ = check_interval.tick() => {
+                    let token = self.cancel_token.child_token();
+                    token.run_until_cancelled(self.check_active_relays()).await;
                 }
                 item = datagram_send_channel.recv() => {
                     let Some(item) = item else {
@@ -1325,15 +1361,14 @@ impl RelayActor {
 
     async fn set_home_relay(&mut self, home_url: Option<RelayUrl>) {
         let home_url_ref = home_url.as_ref();
-        n0_future::join_all(self.active_relays.iter().map(|(url, handle)| async move {
-            let is_preferred = Some(url) == home_url_ref;
-            handle
-                .inbox_addr
-                .send(ActiveRelayMessage::SetHomeRelay(is_preferred))
-                .await
-                .ok()
-        }))
-        .await;
+        let results =
+            n0_future::join_all(self.active_relays.iter().map(|(url, handle)| async move {
+                let is_preferred = Some(url) == home_url_ref;
+                let msg = ActiveRelayMessage::SetHomeRelay(is_preferred);
+                (url.clone(), handle.send(msg).await)
+            }))
+            .await;
+        self.replace_unresponsive(results);
         // Ensure we have an ActiveRelayActor for the current home relay.
         if let Some(home_url) = home_url {
             self.active_relay_handle(home_url);
@@ -1359,29 +1394,23 @@ impl RelayActor {
         // we have an open connection to a relay endpoint where we'd heard from that peer
         // already.  E.g. maybe they dialed our home relay recently.
         {
-            // Futures which return Some(RelayUrl) if the relay knows about the remote endpoint.
             let check_futs = self.active_relays.iter().map(|(url, handle)| async move {
-                let (tx, rx) = oneshot::channel();
-                handle
-                    .prio_inbox_addr
-                    .send(ActiveRelayPrioMessage::HasEndpointRoute(
-                        *remote_endpoint,
-                        tx,
-                    ))
-                    .await
-                    .ok();
-                match rx.await {
-                    Ok(true) => Some(url.clone()),
-                    _ => None,
-                }
+                (
+                    url.clone(),
+                    handle.has_endpoint_route(*remote_endpoint).await,
+                )
             });
             let mut futures = FuturesUnorderedBounded::from_iter(check_futs);
-            while let Some(maybe_url) = futures.next().await {
-                if maybe_url.is_some() {
-                    found_relay = maybe_url;
+            let mut results = Vec::new();
+            while let Some((url, has_route)) = futures.next().await {
+                if let Ok(true) = has_route {
+                    found_relay = Some(url);
                     break;
                 }
+                results.push((url, has_route));
             }
+            drop(futures);
+            self.replace_unresponsive(results);
         }
         let url = found_relay.unwrap_or(url.clone());
         self.active_relay_handle(url)
@@ -1443,13 +1472,14 @@ impl RelayActor {
             my_relay: self.config.my_relay.clone(),
         };
         let actor = ActiveRelayActor::new(opts);
-        self.active_relay_tasks.spawn(
+        let task = self.active_relay_tasks.spawn(
             async move {
                 actor.run().await;
             }
             .instrument(span),
         );
         let handle = ActiveRelayHandle {
+            task,
             prio_inbox_addr: prio_inbox_tx,
             inbox_addr: inbox_tx,
             datagrams_send_queue: send_datagram_tx,
@@ -1475,9 +1505,23 @@ impl RelayActor {
 
     /// Sends a [`ActiveRelayMessage::CheckConnection`] to all active relays with current
     /// local IPs.
-    async fn send_check_connection(&self) {
+    async fn send_check_connection(&mut self) {
+        // Runs in its own task because part of it is synchronous: a timeout alone could
+        // not interrupt that.
         #[cfg(not(wasm_browser))]
-        let ifs = interfaces::State::new().await;
+        let read_interfaces = AbortOnDropHandle::new(task::spawn((self.read_interfaces)()));
+        #[cfg(not(wasm_browser))]
+        let ifs = match time::timeout(READ_INTERFACES_TIMEOUT, read_interfaces).await {
+            Ok(Ok(ifs)) => ifs,
+            Ok(Err(err)) => {
+                warn!("Reading network interfaces failed, not checking relay connections: {err:#}");
+                return;
+            }
+            Err(_) => {
+                warn!("Reading network interfaces timed out, not checking relay connections");
+                return;
+            }
+        };
         #[cfg(not(wasm_browser))]
         let local_ips: Vec<_> = ifs
             .interfaces
@@ -1489,17 +1533,48 @@ impl RelayActor {
         // in the ActiveRelayActor, though.
         #[cfg(wasm_browser)]
         let local_ips = Vec::new();
-        let send_futs = self.active_relays.values().map(|handle| {
-            let local_ips = local_ips.clone();
-            async move {
-                handle
-                    .inbox_addr
-                    .send(ActiveRelayMessage::CheckConnection { local_ips })
-                    .await
-                    .ok();
-            }
+        let send_futs = self.active_relays.iter().map(|(url, handle)| {
+            let msg = ActiveRelayMessage::CheckConnection {
+                local_ips: local_ips.clone(),
+            };
+            async move { (url.clone(), handle.send(msg).await) }
         });
-        n0_future::join_all(send_futs).await;
+        let results = n0_future::join_all(send_futs).await;
+        self.replace_unresponsive(results);
+    }
+
+    /// Replaces every [`ActiveRelayActor`] that no longer answers.
+    ///
+    /// Asks for the route to ourselves. Only that an answer comes matters, and an actor
+    /// answers route queries in all its states.
+    async fn check_active_relays(&mut self) {
+        let id = self.config.secret_key.public();
+        let check_futs = self
+            .active_relays
+            .iter()
+            .map(|(url, handle)| async move { (url.clone(), handle.has_endpoint_route(id).await) });
+        let results = n0_future::join_all(check_futs).await;
+        self.replace_unresponsive(results);
+    }
+
+    /// Aborts each [`ActiveRelayActor`] whose request timed out.
+    ///
+    /// The home relay gets a new actor right away, other relays get one when they are next
+    /// needed. This does not wait for the old task to end, as it may never do so.
+    fn replace_unresponsive<T>(&mut self, results: Vec<(RelayUrl, Result<T, ActorUnresponsive>)>) {
+        let mut removed = false;
+        for (url, res) in results {
+            if res.is_err()
+                && let Some(handle) = self.active_relays.remove(&url)
+            {
+                warn!(%url, "Relay actor unresponsive for {ACTOR_REQUEST_TIMEOUT:?}, replacing it");
+                handle.task.abort();
+                removed = true;
+            }
+        }
+        if removed {
+            self.reap_active_relays();
+        }
     }
 
     /// Cleans up [`ActiveRelayActor`]s which have stopped running.
@@ -1552,7 +1627,8 @@ fn log_active_relay_task_result(res: Result<(), JoinError>) {
     match res {
         Ok(()) => (),
         Err(err) if err.is_panic() => error!("ActiveRelayActor task panicked: {err:#?}"),
-        Err(err) if err.is_cancelled() => error!("ActiveRelayActor cancelled: {err:#?}"),
+        // On shutdown, or after `RelayActor::replace_unresponsive`, which logs a warning.
+        Err(err) if err.is_cancelled() => debug!("ActiveRelayActor cancelled: {err:#?}"),
         Err(err) => error!("ActiveRelayActor failed: {err:#?}"),
     }
 }
@@ -1560,9 +1636,37 @@ fn log_active_relay_task_result(res: Result<(), JoinError>) {
 /// Handle to one [`ActiveRelayActor`].
 #[derive(Debug, Clone)]
 struct ActiveRelayHandle {
+    task: AbortHandle,
     prio_inbox_addr: mpsc::Sender<ActiveRelayPrioMessage>,
     inbox_addr: mpsc::Sender<ActiveRelayMessage>,
     datagrams_send_queue: mpsc::Sender<RelaySendItem>,
+}
+
+/// An [`ActiveRelayActor`] missed the [`ACTOR_REQUEST_TIMEOUT`].
+#[derive(Debug)]
+struct ActorUnresponsive;
+
+impl ActiveRelayHandle {
+    /// Queues a message. A stopped actor is not an error: it is reaped anyway.
+    async fn send(&self, msg: ActiveRelayMessage) -> Result<(), ActorUnresponsive> {
+        match time::timeout(ACTOR_REQUEST_TIMEOUT, self.inbox_addr.send(msg)).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err(ActorUnresponsive),
+        }
+    }
+
+    /// Asks whether the relay has a route to `endpoint`. A stopped actor has none.
+    async fn has_endpoint_route(&self, endpoint: EndpointId) -> Result<bool, ActorUnresponsive> {
+        let query = async {
+            let (tx, rx) = oneshot::channel();
+            let msg = ActiveRelayPrioMessage::HasEndpointRoute(endpoint, tx);
+            self.prio_inbox_addr.send(msg).await.ok();
+            rx.await.unwrap_or(false)
+        };
+        time::timeout(ACTOR_REQUEST_TIMEOUT, query)
+            .await
+            .map_err(|_| ActorUnresponsive)
+    }
 }
 
 /// A single datagram received from a relay server.
@@ -1578,7 +1682,10 @@ pub(crate) struct RelayRecvDatagram {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::{Arc, atomic::AtomicBool},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
         time::Duration,
     };
 
@@ -1589,16 +1696,18 @@ mod tests {
         tls::{CaTlsConfig, default_provider},
     };
     use n0_error::{AnyError as Error, Result, StackResultExt, StdResultExt};
+    use n0_future::boxed::BoxFuture;
     use n0_tracing_test::traced_test;
+    use netwatch::interfaces;
     use tokio::sync::{mpsc, oneshot};
     use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
     use tracing::{Instrument, info, info_span};
 
     use super::{
-        ActiveRelayActor, ActiveRelayActorOptions, ActiveRelayHandle, ActiveRelayMessage,
-        ActiveRelayPrioMessage, Config, RELAY_INACTIVE_CLEANUP_TIME, RelayActor, RelayActorMessage,
-        RelayConnectionOptions, RelayMap, RelayRecvDatagram, RelaySendItem, RelaySendReceiver,
-        Report, UNDELIVERABLE_DATAGRAM_TIMEOUT,
+        ACTOR_CHECK_INTERVAL, ActiveRelayActor, ActiveRelayActorOptions, ActiveRelayHandle,
+        ActiveRelayMessage, ActiveRelayPrioMessage, Config, RELAY_INACTIVE_CLEANUP_TIME,
+        RelayActor, RelayActorMessage, RelayConnectionOptions, RelayMap, RelayRecvDatagram,
+        RelaySendItem, RelaySendReceiver, Report, UNDELIVERABLE_DATAGRAM_TIMEOUT,
     };
     use crate::{dns::DnsResolver, metrics::SocketMetrics, test_utils};
 
@@ -1657,6 +1766,7 @@ mod tests {
         let (inbox_addr, mut inbox_rx) = mpsc::channel(1);
         let (datagrams_send_queue, _datagrams_send_rx) = mpsc::channel(1);
         let handle = ActiveRelayHandle {
+            task: actor.active_relay_tasks.spawn(std::future::pending()),
             prio_inbox_addr,
             inbox_addr,
             datagrams_send_queue,
@@ -1727,7 +1837,13 @@ mod tests {
     /// back any datagram it receives from the relay.  This is used by the
     /// [`ActiveRelayActor`] under test to check connectivity works.
     fn start_echo_endpoint(relay_url: RelayUrl) -> (EndpointId, AbortOnDropHandle<()>) {
-        let secret_key = SecretKey::from_bytes(&[8u8; 32]);
+        start_echo_endpoint_with_key(SecretKey::from_bytes(&[8u8; 32]), relay_url)
+    }
+
+    fn start_echo_endpoint_with_key(
+        secret_key: SecretKey,
+        relay_url: RelayUrl,
+    ) -> (EndpointId, AbortOnDropHandle<()>) {
         let (recv_datagram_tx, mut recv_datagram_rx) = mpsc::channel(16);
         let (send_datagram_tx, send_datagram_rx) = mpsc::channel(16);
         let (prio_inbox_tx, prio_inbox_rx) = mpsc::channel(8);
@@ -2597,7 +2713,7 @@ mod tests {
     }
 
     /// Like [`send_recv_echo`], with a caller-chosen overall deadline that fails the
-    /// test with an error instead of a panic.
+    /// test with an error instead of a panic. Skips late echoes of other items.
     async fn send_recv_echo_within(
         deadline: Duration,
         item: RelaySendItem,
@@ -2608,10 +2724,13 @@ mod tests {
             loop {
                 let res = tokio::time::timeout(UNDELIVERABLE_DATAGRAM_TIMEOUT, async {
                     tx.send(item.clone()).await.std_context("send item")?;
-                    let RelayRecvDatagram { datagrams, .. } =
-                        rx.recv().await.std_context("receive queue closed")?;
-                    assert_eq!(datagrams, item.datagrams);
-                    Ok::<_, Error>(())
+                    loop {
+                        let RelayRecvDatagram { datagrams, .. } =
+                            rx.recv().await.std_context("receive queue closed")?;
+                        if datagrams == item.datagrams {
+                            return Ok::<_, Error>(());
+                        }
+                    }
                 })
                 .await;
                 if matches!(res, Ok(Ok(()))) {
@@ -2621,5 +2740,236 @@ mod tests {
         })
         .await
         .std_context("echo deadline exceeded")
+    }
+
+    /// Creates a [`RelayActor`] that is not running yet.
+    fn new_relay_actor() -> (RelayActor, mpsc::Receiver<RelayRecvDatagram>) {
+        let (recv_tx, recv_rx) = mpsc::channel(16);
+        let config = Config {
+            my_relay: Default::default(),
+            secret_key: SecretKey::from_bytes(&[1u8; 32]),
+            dns_resolver: DnsResolver::new(),
+            proxy_url: None,
+            min_protocol_version: crate::RelayProtocolVersion::OLDEST,
+            ipv6_reported: Arc::new(AtomicBool::new(false)),
+            tls_config: CaTlsConfig::insecure_skip_verify()
+                .client_config(default_provider())
+                .expect("infallible"),
+            metrics: Default::default(),
+            relay_map: RelayMap::empty(),
+        };
+        let actor = RelayActor::new(config, recv_tx, CancellationToken::new());
+        (actor, recv_rx)
+    }
+
+    /// Runs `actor`, returning its inbox, its datagram queue and its task.
+    fn spawn_relay_actor(
+        actor: RelayActor,
+    ) -> (
+        mpsc::Sender<RelayActorMessage>,
+        mpsc::Sender<RelaySendItem>,
+        AbortOnDropHandle<()>,
+    ) {
+        let (msg_tx, msg_rx) = mpsc::channel(256);
+        let (send_tx, receiver) = mpsc::channel(256);
+        let send_rx = RelaySendReceiver {
+            receiver,
+            space: Default::default(),
+        };
+        let task = tokio::spawn(
+            actor
+                .run(msg_rx, send_rx)
+                .instrument(info_span!("relay-actor")),
+        );
+        (msg_tx, send_tx, AbortOnDropHandle::new(task))
+    }
+
+    /// Waits until the relay server answers a ping sent through `handle`.
+    async fn wait_connected(handle: &ActiveRelayHandle) -> Result {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (tx, rx) = oneshot::channel();
+                let msg = ActiveRelayMessage::PingServer(tx);
+                handle.inbox_addr.try_send(msg).ok();
+                if let Ok(Ok(())) = tokio::time::timeout(Duration::from_millis(200), rx).await {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .std_context("relay connection does not work")
+    }
+
+    /// Starts a connection to `url` in `actor`, then hangs it with a full inbox.
+    async fn start_hung_relay(actor: &mut RelayActor, url: &RelayUrl) -> Result {
+        let handle = actor.active_relay_handle(url.clone());
+        wait_connected(&handle).await?;
+        handle.inbox_addr.send(ActiveRelayMessage::Hang).await.ok();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while handle
+            .inbox_addr
+            .try_send(ActiveRelayMessage::SetHomeRelay(false))
+            .is_ok()
+        {}
+        Ok(())
+    }
+
+    /// A hung relay connection is found and replaced without any request that
+    /// involves it, while the connection to another relay keeps working.
+    #[tokio::test]
+    #[traced_test]
+    async fn hung_home_relay_is_restarted_while_other_relay_works() -> Result {
+        let (_map_a, home_url, _server_a) = test_utils::run_relay_server().await?;
+        let (_map_b, other_url, _server_b) = test_utils::run_relay_server().await?;
+        let (home_peer, _home_echo) = start_echo_endpoint(home_url.clone());
+        // Another peer: one that is known on the home relay would be reached through it.
+        let (other_peer, _other_echo) =
+            start_echo_endpoint_with_key(SecretKey::from_bytes(&[9u8; 32]), other_url.clone());
+        let via_home = RelaySendItem {
+            remote_endpoint: home_peer,
+            url: home_url.clone(),
+            datagrams: Datagrams::from(b"via home"),
+        };
+        let via_other = RelaySendItem {
+            remote_endpoint: other_peer,
+            url: other_url,
+            datagrams: Datagrams::from(b"via other"),
+        };
+
+        let (mut actor, mut recv_rx) = new_relay_actor();
+        let my_relay = actor.config.my_relay.clone();
+        let report = Report {
+            preferred_relay: Some(home_url.clone()),
+            ..Default::default()
+        };
+        actor.on_network_change(report).await;
+        let home = actor.active_relay_handle(home_url);
+        let (msg_tx, send_tx, _task) = spawn_relay_actor(actor);
+        send_recv_echo(via_home.clone(), &send_tx, &mut recv_rx).await?;
+        send_recv_echo(via_other.clone(), &send_tx, &mut recv_rx).await?;
+
+        home.inbox_addr.send(ActiveRelayMessage::Hang).await.ok();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send_recv_echo(via_other.clone(), &send_tx, &mut recv_rx).await?;
+
+        tokio::time::pause();
+        tokio::time::advance(ACTOR_CHECK_INTERVAL).await;
+        tokio::time::resume();
+        let deadline = Duration::from_secs(20);
+        send_recv_echo_within(deadline, via_other, &send_tx, &mut recv_rx)
+            .await
+            .std_context("other relay stopped working")?;
+        send_recv_echo_within(deadline, via_home, &send_tx, &mut recv_rx)
+            .await
+            .std_context("hung home relay was not restarted")?;
+        assert!(home.inbox_addr.is_closed(), "hung actor still exists");
+        assert!(my_relay.get().is_some_and(|status| status.is_connected()));
+
+        for _ in 0..300 {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                msg_tx.send(RelayActorMessage::CheckConnectionAfterNetworkChange),
+            )
+            .await
+            .std_context("relay actor stopped reading its inbox")?
+            .std_context("relay actor gone")?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn hung_relay_is_restarted_by_home_relay_change() -> Result {
+        let (_map, url, _server) = test_utils::run_relay_server().await?;
+        let (mut actor, _recv_rx) = new_relay_actor();
+        start_hung_relay(&mut actor, &url).await?;
+        let report = Report {
+            preferred_relay: Some(url.clone()),
+            ..Default::default()
+        };
+        tokio::time::timeout(Duration::from_secs(10), actor.on_network_change(report))
+            .await
+            .std_context("relay actor waits on the hung connection")?;
+        wait_connected(&actor.active_relay_handle(url)).await
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn hung_relay_is_restarted_by_connection_check() -> Result {
+        let (_map, url, _server) = test_utils::run_relay_server().await?;
+        let (mut actor, _recv_rx) = new_relay_actor();
+        start_hung_relay(&mut actor, &url).await?;
+        tokio::time::timeout(Duration::from_secs(10), actor.send_check_connection())
+            .await
+            .std_context("relay actor waits on the hung connection")?;
+        wait_connected(&actor.active_relay_handle(url)).await
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn hung_relay_is_restarted_by_route_query() -> Result {
+        let (_map, url, _server) = test_utils::run_relay_server().await?;
+        let (mut actor, _recv_rx) = new_relay_actor();
+        start_hung_relay(&mut actor, &url).await?;
+        let new_url: RelayUrl = "https://relay.invalid".parse().unwrap();
+        let peer = SecretKey::from_bytes(&[2u8; 32]).public();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            actor.active_relay_handle_for_endpoint(&new_url, &peer),
+        )
+        .await
+        .std_context("relay actor waits on the hung connection")?;
+        wait_connected(&actor.active_relay_handle(url)).await
+    }
+
+    /// Checks that relays keep working while reading the network interfaces hangs.
+    async fn relay_works_while_interfaces_hang(
+        read_interfaces: fn() -> BoxFuture<interfaces::State>,
+    ) -> Result {
+        let (_map, url, _server) = test_utils::run_relay_server().await?;
+        let (peer, _echo) = start_echo_endpoint(url.clone());
+        let (mut actor, mut recv_rx) = new_relay_actor();
+        actor.read_interfaces = read_interfaces;
+        let (msg_tx, send_tx, _task) = spawn_relay_actor(actor);
+        let item = RelaySendItem {
+            remote_endpoint: peer,
+            url,
+            datagrams: Datagrams::from(b"hello"),
+        };
+        send_recv_echo(item.clone(), &send_tx, &mut recv_rx).await?;
+        msg_tx
+            .send(RelayActorMessage::CheckConnectionAfterNetworkChange)
+            .await
+            .std_context("relay actor gone")?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        send_recv_echo_within(Duration::from_secs(10), item, &send_tx, &mut recv_rx)
+            .await
+            .std_context("relay actor waits on the network interfaces")
+    }
+
+    #[tokio::test]
+    #[traced_test]
+    async fn relay_works_while_interfaces_never_answer() -> Result {
+        relay_works_while_interfaces_hang(|| Box::pin(std::future::pending())).await
+    }
+
+    /// Part of reading the interfaces is synchronous, so it can block its thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[traced_test]
+    async fn relay_works_while_interfaces_block_their_thread() -> Result {
+        static BLOCKED: AtomicBool = AtomicBool::new(true);
+        let res = relay_works_while_interfaces_hang(|| {
+            Box::pin(async {
+                while BLOCKED.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                interfaces::State::fake()
+            })
+        })
+        .await;
+        // Lets the runtime of this test shut down.
+        BLOCKED.store(false, Ordering::Relaxed);
+        res
     }
 }
