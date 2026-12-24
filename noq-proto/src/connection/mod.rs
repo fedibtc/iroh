@@ -1085,7 +1085,9 @@ impl Connection {
                 .map(|p| p.data.rtt.get())
                 .min()
                 .expect("one path exists");
-            self.spaces[SpaceId::Data].pending.ack_frequency = self
+            // A frame that is already pending stays pending: it may be a retransmission, or have
+            // been deferred because it did not fit the last packet.
+            self.spaces[SpaceId::Data].pending.ack_frequency |= self
                 .ack_frequency
                 .should_send_ack_frequency(rtt, config, &self.peer_params)
                 && self.highest_space == SpaceKind::Data
@@ -1669,7 +1671,7 @@ impl Connection {
                     .map(|(&path_id, _)| path_id)
                     .collect::<Vec<_>>()
                 {
-                    Self::populate_acks(
+                    if !Self::populate_acks(
                         now,
                         self.receiving_ecn,
                         path_id,
@@ -1679,7 +1681,12 @@ impl Connection {
                         &mut builder,
                         &mut self.path_stats.get_mut(path_id).frame_tx,
                         self.crypto_state.has_keys(space_id.encryption_level()),
-                    );
+                        frame::ConnectionClose::SIZE_BOUND + 1,
+                    ) {
+                        // Keep room for the CONNECTION_CLOSE frame below; remaining ACKs
+                        // are dropped from this packet (they are not essential on close).
+                        break;
+                    }
                 }
 
                 // Since there only 64 ACK frames there will always be enough space
@@ -1741,7 +1748,8 @@ impl Connection {
                 };
             }
 
-            self.populate_packet(now, space_id, path_id, scheduling_info, &mut builder);
+            let deferred_frames =
+                self.populate_packet(now, space_id, path_id, scheduling_info, &mut builder);
 
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
@@ -1771,6 +1779,17 @@ impl Connection {
                     Timer::PerPath(*path_id, PathTimer::MaxAckDelay),
                     self.qlog.with_time(now),
                 );
+            }
+
+            if deferred_frames {
+                // Later datagrams in this GSO batch can't be larger than the first, so the
+                // deferred frames might not fit in any of them. End the batch here: they fit
+                // in the full-sized datagram the next transmit starts with.
+                let last_pn = builder.packet_number;
+                builder.finish_and_track(now, self, path_id, pad_datagram);
+                return PollPathSpaceStatus::Send {
+                    last_packet_number: last_pn,
+                };
             }
 
             // Now we need to finish the packet.  Before we do so we need to know if we will
@@ -6089,6 +6108,8 @@ impl Connection {
     /// *path_exclusive_only* means to only build frames which can only be sent on this
     /// *path.  This is used in multipath for backup paths while there is still an active
     /// *path.
+    ///
+    /// Returns `true` if a frame did not fit and was left pending for a later packet.
     fn populate_packet<'a, 'b>(
         &mut self,
         now: Instant,
@@ -6096,7 +6117,8 @@ impl Connection {
         path_id: PathId,
         scheduling_info: &PathSchedulingInfo,
         builder: &mut PacketBuilder<'a, 'b>,
-    ) {
+    ) -> bool {
+        let mut deferred_frames = false;
         let is_multipath_negotiated = self.is_multipath_negotiated();
         let space_has_keys = self.crypto_state.has_keys(space_id.encryption_level());
         let is_0rtt = space_id == SpaceId::Data && !space_has_keys;
@@ -6149,7 +6171,7 @@ impl Connection {
                 .map(|(&path_id, _)| path_id)
                 .collect::<Vec<_>>()
             {
-                Self::populate_acks(
+                if !Self::populate_acks(
                     now,
                     self.receiving_ecn,
                     path_id,
@@ -6159,16 +6181,24 @@ impl Connection {
                     builder,
                     stats,
                     space_has_keys,
-                );
+                    0,
+                ) {
+                    // Not enough room for this path's ACK frame; the rest stay pending
+                    // and ride in a later packet.
+                    deferred_frames = true;
+                    break;
+                }
             }
         }
 
         // ACK_FREQUENCY
-        if !scheduling_info.is_abandoned
+        let send_ack_frequency = !scheduling_info.is_abandoned
             && scheduling_info.can_send_data
             && scheduling_info.status_allows_data
-            && mem::replace(&mut space.pending.ack_frequency, false)
-        {
+            && space.pending.ack_frequency;
+        if send_ack_frequency && builder.frame_space_remaining() < frame::AckFrequency::SIZE_BOUND {
+            deferred_frames = true;
+        } else if send_ack_frequency {
             let sequence_number = self.ack_frequency.next_sequence_number();
 
             // Safe to unwrap because this is always provided when ACK frequency is enabled
@@ -6188,6 +6218,7 @@ impl Connection {
                 reordering_threshold: config.reordering_threshold,
             };
             builder.write_frame(frame, stats);
+            space.pending.ack_frequency = false;
 
             self.ack_frequency
                 .ack_frequency_sent(path_id, builder.packet_number, max_ack_delay);
@@ -6601,6 +6632,8 @@ impl Connection {
                 scheduling_info.status_allows_data,
             );
         }
+
+        deferred_frames
     }
 
     /// Write pending ACKs into a buffer
@@ -6614,7 +6647,8 @@ impl Connection {
         builder: &mut PacketBuilder<'a, 'b>,
         stats: &mut FrameStats,
         space_has_keys: bool,
-    ) {
+        reserve: usize,
+    ) -> bool {
         // 0-RTT packets must never carry acks (which would have to be of handshake packets)
         debug_assert!(space_has_keys, "tried to send ACK in 0-RTT");
 
@@ -6644,13 +6678,24 @@ impl Connection {
         let delay = delay_micros >> ack_delay_exp.into_inner();
 
         if is_multipath_negotiated && space_id == SpaceId::Data {
-            if !ranges.is_empty() {
-                let frame = frame::PathAck::encoder(path_id, delay, ranges, ecn);
-                builder.write_frame(frame, stats);
+            let frame = frame::PathAck::encoder(path_id, delay, ranges, ecn);
+            // Each path writes its own ACK frame into the same packet, so leaving the
+            // remaining space unchecked can overflow the datagram. A single ACK frame
+            // (at most MAX_ACK_BLOCKS ranges) always fits a fresh minimum-MTU packet, so
+            // if it does not fit here we defer it: the ACKs stay pending and are sent in a
+            // later packet. `reserve` keeps room for a trailing frame (e.g. CONNECTION_CLOSE).
+            if builder.frame_space_remaining() < frame.size() + reserve {
+                return false;
             }
+            builder.write_frame(frame, stats);
         } else {
-            builder.write_frame(frame::Ack::encoder(delay, ranges, ecn), stats);
+            let frame = frame::Ack::encoder(delay, ranges, ecn);
+            if builder.frame_space_remaining() < frame.size() + reserve {
+                return false;
+            }
+            builder.write_frame(frame, stats);
         }
+        true
     }
 
     fn close_common(&mut self) {
@@ -7842,3 +7887,4 @@ mod tests {
         assert_eq!(t.max(), Some(PathId(3)));
     }
 }
+
