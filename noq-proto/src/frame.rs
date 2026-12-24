@@ -938,7 +938,8 @@ impl ConnectionClose {
         out.write(self.error_code); // <= 8 bytes
         out.write(self.frame_type); // <= 8 bytes
         let max_len = max_len
-            - 3
+            - 1
+            - VarInt::from(self.error_code).size()
             - self.frame_type.size()
             - VarInt::from_u64(self.reason.len() as u64).unwrap().size();
         let actual_len = self.reason.len().min(max_len);
@@ -980,7 +981,10 @@ impl ApplicationClose {
     pub(crate) fn encode<W: BufMut>(&self, out: &mut W, max_len: usize) {
         out.write(FrameType::ApplicationClose); // 1 byte
         out.write(self.error_code); // <= 8 bytes
-        let max_len = max_len - 3 - VarInt::from_u64(self.reason.len() as u64).unwrap().size();
+        let max_len = max_len
+            - 1
+            - self.error_code.size()
+            - VarInt::from_u64(self.reason.len() as u64).unwrap().size();
         let actual_len = self.reason.len().min(max_len);
         out.write_var(actual_len as u64); // <= 8 bytes
         out.put_slice(&self.reason[0..actual_len]); // whatever's left
@@ -1071,6 +1075,33 @@ impl<'a> PathAckEncoder<'a> {
             true => FrameType::PathAckEcn,
             false => FrameType::PathAck,
         }
+    }
+
+    /// The exact number of bytes [`Self::encode`] will write.
+    pub(crate) fn size(&self) -> usize {
+        let mut rest = self.ranges.iter().rev();
+        let first = rest
+            .next()
+            .expect("Caller has verified ranges is non empty");
+        let largest = first.end - 1;
+        let first_size = first.end - first.start;
+        let mut n = self.get_type().size();
+        n += VarInt(u64::from(self.path_id.0)).size();
+        n += VarInt(largest).size();
+        n += VarInt(self.delay).size();
+        n += VarInt(self.ranges.range_count() as u64 - 1).size();
+        n += VarInt(first_size - 1).size();
+        let mut prev = first.start;
+        for block in rest {
+            let size = block.end - block.start;
+            n += VarInt(prev - block.end - 1).size();
+            n += VarInt(size - 1).size();
+            prev = block.start;
+        }
+        if let Some(x) = self.ecn {
+            n += VarInt(x.ect0).size() + VarInt(x.ect1).size() + VarInt(x.ce).size();
+        }
+        n
     }
 }
 
@@ -1184,6 +1215,30 @@ impl<'a> AckEncoder<'a> {
             true => FrameType::AckEcn,
             false => FrameType::Ack,
         }
+    }
+
+    /// The exact number of bytes [`Self::encode`] will write.
+    pub(crate) fn size(&self) -> usize {
+        let mut rest = self.ranges.iter().rev();
+        let first = rest.next().expect("Caller has verified ranges is non empty");
+        let largest = first.end - 1;
+        let first_size = first.end - first.start;
+        let mut n = self.get_type().size();
+        n += VarInt(largest).size();
+        n += VarInt(self.delay).size();
+        n += VarInt(self.ranges.range_count() as u64 - 1).size();
+        n += VarInt(first_size - 1).size();
+        let mut prev = first.start;
+        for block in rest {
+            let size = block.end - block.start;
+            n += VarInt(prev - block.end - 1).size();
+            n += VarInt(size - 1).size();
+            prev = block.start;
+        }
+        if let Some(x) = self.ecn {
+            n += VarInt(x.ect0).size() + VarInt(x.ect1).size() + VarInt(x.ce).size();
+        }
+        n
     }
 }
 
@@ -2082,6 +2137,9 @@ pub(crate) struct AckFrequency {
 }
 
 impl AckFrequency {
+    /// Upper bound on the encoded size: the frame type plus four `VarInt`s.
+    pub(crate) const SIZE_BOUND: usize = VarInt(FrameType::AckFrequency.to_u64()).size() + 4 * 8;
+
     const fn get_type(&self) -> FrameType {
         FrameType::AckFrequency
     }
@@ -2521,6 +2579,50 @@ mod test {
     use super::*;
     use crate::coding::Encodable;
     use assert_matches::assert_matches;
+    use test_strategy::proptest;
+
+    /// `size` must match what `encode` writes: packets are filled based on it.
+    #[proptest]
+    fn ack_encoder_size_is_exact(ack: PathAck) {
+        for ecn in [None, ack.ecn.as_ref()] {
+            let mut buf = Vec::new();
+            let frame = PathAck::encoder(ack.path_id, ack.delay, &ack.ranges, ecn);
+            frame.encode(&mut buf);
+            assert_eq!(frame.size(), buf.len());
+
+            buf.clear();
+            let frame = Ack::encoder(ack.delay, &ack.ranges, ecn);
+            frame.encode(&mut buf);
+            assert_eq!(frame.size(), buf.len());
+        }
+    }
+
+    /// A close frame is only written if more than `SIZE_BOUND` bytes are left, and must then stay
+    /// within them, whatever the size of its error code and reason.
+    #[test]
+    fn close_fits_max_len() {
+        let reason = Bytes::from(vec![b'x'; 2000]);
+        for code in [0, 1 << 6, 1 << 14, 1 << 30] {
+            let code = VarInt::from_u64(code).unwrap();
+            for max_len in ConnectionClose::SIZE_BOUND + 1..1500 {
+                for close in [
+                    Close::from(ConnectionClose {
+                        error_code: code.into(),
+                        frame_type: MaybeFrame::Unknown(1 << 30),
+                        reason: reason.clone(),
+                    }),
+                    Close::from(ApplicationClose {
+                        error_code: code,
+                        reason: reason.clone(),
+                    }),
+                ] {
+                    let mut buf = Vec::new();
+                    close.encoder(max_len).encode(&mut buf);
+                    assert!(buf.len() <= max_len, "{} > {max_len}", buf.len());
+                }
+            }
+        }
+    }
 
     #[test]
     fn frame_type() {
