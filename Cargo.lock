@@ -3183,8 +3183,6 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "554fa94a7dd9ef63d7b2dbf7d851466945d4ee6a0f76f512dba1f3a406d2a872"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
