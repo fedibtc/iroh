@@ -1098,7 +1098,9 @@ impl Connection {
                 .map(|p| p.data.rtt.get())
                 .min()
                 .expect("one path exists");
-            self.spaces[SpaceId::Data].pending.ack_frequency = self
+            // A frame that is already pending stays pending: it may be a retransmission, or have
+            // been deferred because it did not fit the last packet.
+            self.spaces[SpaceId::Data].pending.ack_frequency |= self
                 .ack_frequency
                 .should_send_ack_frequency(rtt, config, &self.peer_params)
                 && self.highest_space == SpaceKind::Data
@@ -1752,7 +1754,8 @@ impl Connection {
                 };
             }
 
-            self.populate_packet(now, space_id, path_id, scheduling_info, &mut builder);
+            let deferred_frames =
+                self.populate_packet(now, space_id, path_id, scheduling_info, &mut builder);
 
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
@@ -1782,6 +1785,17 @@ impl Connection {
                     Timer::PerPath(*path_id, PathTimer::MaxAckDelay),
                     self.qlog.with_time(now),
                 );
+            }
+
+            if deferred_frames {
+                // Later datagrams in this GSO batch can't be larger than the first, so the
+                // deferred frames might not fit in any of them. End the batch here: they fit
+                // in the full-sized datagram the next transmit starts with.
+                let last_pn = builder.packet_number;
+                builder.finish_and_track(now, self, path_id, pad_datagram);
+                return PollPathSpaceStatus::Send {
+                    last_packet_number: last_pn,
+                };
             }
 
             // Now we need to finish the packet.  Before we do so we need to know if we will
@@ -6139,6 +6153,8 @@ impl Connection {
     /// *path_exclusive_only* means to only build frames which can only be sent on this
     /// *path.  This is used in multipath for backup paths while there is still an active
     /// *path.
+    ///
+    /// Returns `true` if a frame did not fit and was left pending for a later packet.
     fn populate_packet<'a, 'b>(
         &mut self,
         now: Instant,
@@ -6146,7 +6162,8 @@ impl Connection {
         path_id: PathId,
         scheduling_info: &PathSchedulingInfo,
         builder: &mut PacketBuilder<'a, 'b>,
-    ) {
+    ) -> bool {
+        let mut deferred_frames = false;
         let is_multipath_negotiated = self.is_multipath_negotiated();
         let space_has_keys = self.crypto_state.has_keys(space_id.encryption_level());
         let is_0rtt = space_id == SpaceId::Data && !space_has_keys;
@@ -6212,11 +6229,13 @@ impl Connection {
         }
 
         // ACK_FREQUENCY
-        if !scheduling_info.is_abandoned
+        let send_ack_frequency = !scheduling_info.is_abandoned
             && scheduling_info.can_send_data
             && scheduling_info.status_allows_data
-            && mem::replace(&mut space.pending.ack_frequency, false)
-        {
+            && space.pending.ack_frequency;
+        if send_ack_frequency && builder.frame_space_remaining() < frame::AckFrequency::SIZE_BOUND {
+            deferred_frames = true;
+        } else if send_ack_frequency {
             let sequence_number = self.ack_frequency.next_sequence_number();
 
             // Safe to unwrap because this is always provided when ACK frequency is enabled
@@ -6236,6 +6255,7 @@ impl Connection {
                 reordering_threshold: config.reordering_threshold,
             };
             builder.write_frame(frame, stats);
+            space.pending.ack_frequency = false;
 
             self.ack_frequency
                 .ack_frequency_sent(path_id, builder.packet_number, max_ack_delay);
@@ -6650,6 +6670,8 @@ impl Connection {
                 scheduling_info.status_allows_data,
             );
         }
+
+        deferred_frames
     }
 
     /// Write pending ACKs into a buffer

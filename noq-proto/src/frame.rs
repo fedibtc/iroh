@@ -2084,6 +2084,9 @@ pub(crate) struct AckFrequency {
 }
 
 impl AckFrequency {
+    /// Upper bound on the encoded size: the frame type plus four `VarInt`s.
+    pub(crate) const SIZE_BOUND: usize = VarInt(FrameType::AckFrequency.to_u64()).size() + 4 * 8;
+
     const fn get_type(&self) -> FrameType {
         FrameType::AckFrequency
     }
