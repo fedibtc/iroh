@@ -1682,7 +1682,7 @@ impl Connection {
                     .iter_mut()
                     .filter(|(_, pns)| !pns.pending_acks.ranges().is_empty())
                 {
-                    Self::populate_acks(
+                    if !Self::populate_acks(
                         now,
                         self.receiving_ecn,
                         *path_id,
@@ -1692,7 +1692,12 @@ impl Connection {
                         &mut builder,
                         &mut self.path_stats.get_mut(*path_id).frame_tx,
                         self.crypto_state.has_keys(space_id.encryption_level()),
-                    );
+                        frame::ConnectionClose::SIZE_BOUND + 1,
+                    ) {
+                        // Keep room for the CONNECTION_CLOSE frame below; remaining ACKs
+                        // are dropped from this packet (they are not essential on close).
+                        break;
+                    }
                 }
 
                 // Since there only 64 ACK frames there will always be enough space
@@ -6214,7 +6219,7 @@ impl Connection {
                 .iter_mut()
                 .filter(|(_, pns)| pns.pending_acks.can_send())
             {
-                Self::populate_acks(
+                if !Self::populate_acks(
                     now,
                     self.receiving_ecn,
                     *path_id,
@@ -6224,7 +6229,13 @@ impl Connection {
                     builder,
                     stats,
                     space_has_keys,
-                );
+                    0,
+                ) {
+                    // Not enough room for this path's ACK frame; the rest stay pending
+                    // and ride in a later packet.
+                    deferred_frames = true;
+                    break;
+                }
             }
         }
 
@@ -6685,7 +6696,8 @@ impl Connection {
         builder: &mut PacketBuilder<'a, 'b>,
         stats: &mut FrameStats,
         space_has_keys: bool,
-    ) {
+        reserve: usize,
+    ) -> bool {
         // 0-RTT packets must never carry acks (which would have to be of handshake packets)
         debug_assert!(space_has_keys, "tried to send ACK in 0-RTT");
 
@@ -6714,13 +6726,24 @@ impl Connection {
         let delay = delay_micros >> ack_delay_exp.into_inner();
 
         if is_multipath_negotiated && space_id == SpaceId::Data {
-            if !ranges.is_empty() {
-                let frame = frame::PathAck::encoder(path_id, delay, ranges, ecn);
-                builder.write_frame(frame, stats);
+            let frame = frame::PathAck::encoder(path_id, delay, ranges, ecn);
+            // Each path writes its own ACK frame into the same packet, so leaving the
+            // remaining space unchecked can overflow the datagram. A single ACK frame
+            // (at most MAX_ACK_BLOCKS ranges) always fits a fresh minimum-MTU packet, so
+            // if it does not fit here we defer it: the ACKs stay pending and are sent in a
+            // later packet. `reserve` keeps room for a trailing frame (e.g. CONNECTION_CLOSE).
+            if builder.frame_space_remaining() < frame.size() + reserve {
+                return false;
             }
+            builder.write_frame(frame, stats);
         } else {
-            builder.write_frame(frame::Ack::encoder(delay, ranges, ecn), stats);
+            let frame = frame::Ack::encoder(delay, ranges, ecn);
+            if builder.frame_space_remaining() < frame.size() + reserve {
+                return false;
+            }
+            builder.write_frame(frame, stats);
         }
+        true
     }
 
     fn close_common(&mut self) {
