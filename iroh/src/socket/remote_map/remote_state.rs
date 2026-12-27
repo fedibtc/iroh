@@ -973,7 +973,11 @@ impl State {
                     | Error::ExtensionNotNegotiated => {
                         // Fatal, no need to retry for now
                     }
-                    Error::Multipath(_) | Error::NotEnoughAddresses => {
+                    Error::NotEnoughAddresses => {
+                        // A new local or remote address triggers holepunching again. An
+                        // endpoint without IP transports never gets a local one.
+                    }
+                    Error::Multipath(_) => {
                         // Retry in a bit
                         let now = Instant::now();
                         let next_hp = now + Duration::from_millis(100);
@@ -1107,9 +1111,12 @@ impl State {
     }
 
     /// Returns the current set of local direct addresses.
-    fn local_candidates(&mut self) -> BTreeSet<SocketAddr> {
+    ///
+    /// Only peeks: taking a new value here would hide the update from the main loop, which
+    /// adds the addresses to the connections and triggers holepunching.
+    fn local_candidates(&self) -> BTreeSet<SocketAddr> {
         self.local_direct_addrs
-            .get()
+            .peek()
             .iter()
             .map(|d| d.addr)
             .collect()

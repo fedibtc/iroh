@@ -2782,6 +2782,41 @@ mod tests {
         Ok(())
     }
 
+    /// Without IP transports there is nothing to holepunch with, so an idle connection must
+    /// not keep trying.
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    #[traced_test]
+    async fn endpoint_relay_only_does_not_retry_holepunching() -> Result {
+        let (relay_map, _relay_url, _relay_server_guard) = run_relay_server().await?;
+        let bind = || {
+            Endpoint::builder(presets::Minimal)
+                .alpns(vec![TEST_ALPN.to_vec()])
+                .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+                .relay_mode(RelayMode::Custom(relay_map.clone()))
+                .clear_ip_transports()
+                .bind()
+        };
+        let server = bind().await?;
+        let client = bind().await?;
+        server.online().await;
+
+        let (conn_client, _conn_server) = tokio::try_join!(
+            async { client.connect(server.addr(), TEST_ALPN).await.anyerr() },
+            async { server.accept().await.anyerr()?.await.anyerr() },
+        )?;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+
+        // One for the new connection, and at most a few for address updates.
+        let attempts = client.metrics().socket.holepunch_attempts.get();
+        assert!(attempts <= 5, "{attempts} holepunch attempts in 2 s");
+        assert!(conn_client.close_reason().is_none());
+
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+
     #[tokio::test]
     #[traced_test]
     async fn endpoint_two_direct_add_relay() -> Result {
