@@ -12,7 +12,7 @@ use std::{
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use arc_swap::ArcSwap;
@@ -22,7 +22,7 @@ use n0_future::{
     Either, MaybeFuture, Stream, StreamExt,
     boxed::BoxFuture,
     stream,
-    time::{self, Duration},
+    time::{self, Duration, Instant},
 };
 use tokio::sync::Notify;
 use url::Url;
@@ -511,9 +511,7 @@ impl Builder {
 
     /// Builds the DNS resolver.
     pub fn build(self) -> DnsResolver {
-        DnsResolver::custom(DefaultResolver(Arc::new(
-            self.into_resolver_builder().build(),
-        )))
+        DnsResolver::custom(DefaultResolver::new(self.into_resolver_builder().build()))
     }
 
     /// Maps this configuration onto the resolver crate's builder.
@@ -553,47 +551,139 @@ impl Builder {
     }
 }
 
+/// How long lookups fail at once while no nameserver can be reached.
+///
+/// Offline, a lookup fails within milliseconds, after several tries at every
+/// nameserver, and callers soon ask again. This keeps an offline host idle.
+const NO_ROUTE_PAUSE: Duration = Duration::from_secs(1);
+
 /// Adapts [`n0_dns_resolver::DnsResolver`] to the [`Resolver`] trait.
 ///
 /// Converts the resolver crate's types to this crate's own, so that
 /// `n0-dns-resolver` stays an internal detail rather than part of the public API.
-#[derive(Debug)]
-struct DefaultResolver(Arc<n0_dns_resolver::DnsResolver>);
+#[derive(Debug, Clone)]
+struct DefaultResolver {
+    resolver: Arc<n0_dns_resolver::DnsResolver>,
+    /// When a failed lookup found this host without a route to any nameserver,
+    /// until the next look at the routes. See [`NO_ROUTE_PAUSE`].
+    no_route_until: Arc<Mutex<Option<Instant>>>,
+}
+
+impl DefaultResolver {
+    fn new(resolver: n0_dns_resolver::DnsResolver) -> Self {
+        Self {
+            resolver: Arc::new(resolver),
+            no_route_until: Default::default(),
+        }
+    }
+
+    /// Runs `lookup`, or fails at once while there is no route.
+    async fn run<T>(
+        &self,
+        lookup: impl Future<Output = Result<T, n0_dns_resolver::Error>>,
+    ) -> Result<T, DnsError> {
+        if self.is_paused() {
+            let err = std::io::Error::from(std::io::ErrorKind::NetworkUnreachable);
+            return Err(e!(DnsError::Resolve, AnyError::from_std(err)));
+        }
+        lookup.await.map_err(|err| {
+            use n0_dns_resolver::Error;
+            // The others are answers, or came too late: there is a route.
+            if matches!(
+                err,
+                Error::Transport { .. } | Error::MissingTlsConfig { .. } | Error::NoResponse { .. }
+            ) {
+                self.look_for_route(&mut self.no_route_until.lock().expect("poisoned"));
+            }
+            map_resolve_error(err)
+        })
+    }
+
+    fn is_paused(&self) -> bool {
+        let mut no_route_until = self.no_route_until.lock().expect("poisoned");
+        match *no_route_until {
+            None => return false,
+            Some(until) if Instant::now() < until => {}
+            Some(_) => self.look_for_route(&mut no_route_until),
+        }
+        no_route_until.is_some()
+    }
+
+    fn look_for_route(&self, no_route_until: &mut Option<Instant>) {
+        let nameservers = self.resolver.configured_nameservers();
+        let addrs = nameservers.iter().map(|nameserver| nameserver.addr());
+        *no_route_until = (!has_route(addrs)).then(|| Instant::now() + NO_ROUTE_PAUSE);
+    }
+}
+
+/// Whether there may be a route to any of `addrs`. Sends nothing.
+///
+/// Only when the system says for each that there is none, no lookup can work,
+/// over any protocol. A socket that fails in another way says nothing about
+/// routes, so lookups go on.
+fn has_route(addrs: impl IntoIterator<Item = SocketAddr>) -> bool {
+    let mut no_route = false;
+    for addr in addrs {
+        let unspecified: IpAddr = match addr {
+            SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+            SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        };
+        let connected =
+            std::net::UdpSocket::bind((unspecified, 0)).and_then(|socket| socket.connect(addr));
+        if !connected.is_err_and(|err| is_no_route(&err)) {
+            return true;
+        }
+        no_route = true;
+    }
+    !no_route
+}
+
+fn is_no_route(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::NetworkUnreachable
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkDown
+            // No own address of that family
+            | ErrorKind::AddrNotAvailable
+    )
+}
 
 impl Resolver for DefaultResolver {
     fn lookup_ipv4(&self, host: String) -> BoxFuture<Result<BoxIter<Ipv4Addr>, DnsError>> {
-        let this = self.0.clone();
+        let this = self.clone();
         Box::pin(async move {
-            let list = this.lookup_ipv4(host).await.map_err(map_resolve_error)?;
+            let list = this.run(this.resolver.lookup_ipv4(host)).await?;
             let iter: BoxIter<_> = Box::new(list.into_iter());
             Ok(iter)
         })
     }
 
     fn lookup_ipv6(&self, host: String) -> BoxFuture<Result<BoxIter<Ipv6Addr>, DnsError>> {
-        let this = self.0.clone();
+        let this = self.clone();
         Box::pin(async move {
-            let list = this.lookup_ipv6(host).await.map_err(map_resolve_error)?;
+            let list = this.run(this.resolver.lookup_ipv6(host)).await?;
             let iter: BoxIter<_> = Box::new(list.into_iter());
             Ok(iter)
         })
     }
 
     fn lookup_txt(&self, host: String) -> BoxFuture<Result<BoxIter<TxtRecordData>, DnsError>> {
-        let this = self.0.clone();
+        let this = self.clone();
         Box::pin(async move {
-            let list = this.lookup_txt(host).await.map_err(map_resolve_error)?;
+            let list = this.run(this.resolver.lookup_txt(host)).await?;
             let iter: BoxIter<TxtRecordData> = Box::new(list.into_iter().map(convert_txt));
             Ok(iter)
         })
     }
 
     fn clear_cache(&self) {
-        self.0.clear_cache();
+        self.resolver.clear_cache();
     }
 
     fn reset(&self) -> Box<dyn Resolver> {
-        Box::new(DefaultResolver(Arc::new(self.0.reset())))
+        Box::new(DefaultResolver::new(self.resolver.reset()))
     }
 }
 
@@ -1247,6 +1337,42 @@ pub(crate) mod tests {
     use n0_tracing_test::traced_test;
 
     use super::*;
+
+    #[test]
+    fn only_a_missing_route_is_no_route() {
+        // Without the right to broadcast, no socket connects to this one. That
+        // says nothing about the route.
+        assert!(has_route([(Ipv4Addr::BROADCAST, 53).into()]));
+        assert!(has_route([(Ipv4Addr::LOCALHOST, 53).into()]));
+        assert!(has_route([]));
+        for kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::ConnectionRefused,
+        ] {
+            assert!(!is_no_route(&kind.into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn lookups_fail_at_once_while_paused() {
+        let resolver = DefaultResolver::new(
+            n0_dns_resolver::Builder::default()
+                .nameserver(n0_dns_resolver::Nameserver::new(
+                    (Ipv4Addr::LOCALHOST, 53).into(),
+                    n0_dns_resolver::DnsProtocol::Udp,
+                ))
+                .build(),
+        );
+        let answers = async || resolver.run(async { Ok(()) }).await.is_ok();
+        assert!(answers().await);
+        let pause = |until| *resolver.no_route_until.lock().unwrap() = Some(until);
+        pause(Instant::now() + Duration::from_secs(60));
+        assert!(!answers().await);
+        // The pause is over, and there is a route.
+        pause(Instant::now());
+        assert!(answers().await);
+        assert!(!resolver.is_paused());
+    }
 
     #[test]
     fn builder_named_nameservers_carry_server_name() {
