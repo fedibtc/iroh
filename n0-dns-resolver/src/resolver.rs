@@ -730,8 +730,9 @@ impl DnsResolver {
                     Ok(reply) if reply.maybe_truncated || query::is_truncated(&reply.response) => {
                         debug!(%addr, "UDP response truncated, fetching the answer over TCP");
                         // The answer does not fit in a datagram: stop sending
-                        // them and bring TCP forward.
+                        // and awaiting them, and bring TCP forward.
                         sends_left = 0;
+                        waiting_for_reply = false;
                         next_send.as_mut().set_none();
                         if tcp.is_none() {
                             tcp_due.as_mut().set_future(time::sleep(Duration::ZERO));
@@ -1581,6 +1582,33 @@ mod tests {
             rtt >= delay,
             "round trip {rtt:?} is shorter than the server's {delay:?}"
         );
+    }
+
+    /// A truncated answer with TCP refused fails at once, so the next nameserver
+    /// gets its turn.
+    #[tokio::test]
+    async fn truncated_answer_without_tcp_fails_at_once() {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let (len, peer) = server.recv_from(&mut buf).await.unwrap();
+            // The query itself, as a response with the TC bit.
+            buf[2] |= 0x82;
+            server.send_to(&buf[..len], peer).await.unwrap();
+            server
+        });
+
+        let resolver = with_proto(addr, DnsProtocol::Udp);
+        let (_, query) = query::build_query("example.com", TYPE::A).unwrap();
+        let res = tokio::time::timeout(
+            Duration::from_secs(1),
+            resolver.udp_query(addr, &query, UDP_RETRANSMIT_MIN),
+        )
+        .await
+        .expect("does not wait for another datagram");
+        assert!(res.is_err());
+        handle.await.unwrap();
     }
 
     /// A reply to a retransmit is timed from the retransmit, not the first send.
