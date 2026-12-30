@@ -10,11 +10,13 @@ members = [
 # Fedi: noq-proto 1.7.0 as published, plus Fedi patches. It keeps its own
 # lockfile, and consumers take it with
 # `[patch.crates-io] noq-proto = { git = "https://github.com/fedibtc/iroh", rev = "..." }`.
-exclude = ["noq-proto"]
+# n0-dns-resolver 0.1.0 is here in the same way.
+exclude = ["noq-proto", "n0-dns-resolver"]
 resolver = "2"
 
-# Fedi: build iroh against the vendored noq-proto, as consumers do.
+# Fedi: build iroh against the vendored crates, as consumers do.
 [patch.crates-io]
+n0-dns-resolver = { path = "n0-dns-resolver" }
 noq-proto = { path = "noq-proto" }
 
 [profile.release]
