@@ -2355,6 +2355,7 @@ dependencies = [
  "arc-swap",
  "cfg_aliases",
  "derive_more",
+ "futures-util",
  "iroh-base",
  "n0-dns-resolver",
  "n0-error",

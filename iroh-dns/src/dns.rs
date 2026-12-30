@@ -7,7 +7,7 @@
 //! are structured.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fmt,
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -16,6 +16,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
+use futures_util::future::{FutureExt, Shared, WeakShared};
 use iroh_base::EndpointId;
 use n0_error::{AnyError, StackError, e, stack_error};
 use n0_future::{
@@ -143,7 +144,7 @@ pub type BoxIter<T> = Box<dyn Iterator<Item = T> + Send + 'static>;
 ///
 /// ```ignore
 /// if let DnsError::Resolve { source, .. } = &err {
-///     if let Some(inner) = source.downcast_ref::<n0_dns_resolver::Error>() {
+///     if let Some(inner) = source.downcast_ref::<Arc<n0_dns_resolver::Error>>() {
 ///         // match on `inner` for the specific failure
 ///     }
 /// }
@@ -567,6 +568,9 @@ struct DefaultResolver {
     /// When a failed lookup found this host without a route to any nameserver,
     /// until the next look at the routes. See [`NO_ROUTE_PAUSE`].
     no_route_until: Arc<Mutex<Option<Instant>>>,
+    ipv4_lookups: InFlight<Vec<Ipv4Addr>>,
+    ipv6_lookups: InFlight<Vec<Ipv6Addr>>,
+    txt_lookups: InFlight<Vec<n0_dns_resolver::TxtRecordData>>,
 }
 
 impl DefaultResolver {
@@ -574,29 +578,42 @@ impl DefaultResolver {
         Self {
             resolver: Arc::new(resolver),
             no_route_until: Default::default(),
+            ipv4_lookups: Default::default(),
+            ipv6_lookups: Default::default(),
+            txt_lookups: Default::default(),
         }
     }
 
-    /// Runs `lookup`, or fails at once while there is no route.
-    async fn run<T>(
-        &self,
-        lookup: impl Future<Output = Result<T, n0_dns_resolver::Error>>,
+    /// Runs `lookup` for `host`, or fails at once while there is no route.
+    ///
+    /// Joins an unfinished lookup of the same `host` instead, if there is one.
+    async fn run<T: Clone + Send + Sync + 'static>(
+        self,
+        in_flight: InFlight<T>,
+        host: String,
+        lookup: impl Future<Output = Result<T, n0_dns_resolver::Error>> + Send + 'static,
     ) -> Result<T, DnsError> {
         if self.is_paused() {
             let err = std::io::Error::from(std::io::ErrorKind::NetworkUnreachable);
             return Err(e!(DnsError::Resolve, AnyError::from_std(err)));
         }
-        lookup.await.map_err(|err| {
-            use n0_dns_resolver::Error;
-            // The others are answers, or came too late: there is a route.
-            if matches!(
-                err,
-                Error::Transport { .. } | Error::MissingTlsConfig { .. } | Error::NoResponse { .. }
-            ) {
-                self.look_for_route(&mut self.no_route_until.lock().expect("poisoned"));
-            }
-            map_resolve_error(err)
-        })
+        in_flight
+            .join_or_start(host, async move {
+                let res = lookup.await;
+                use n0_dns_resolver::Error;
+                // The others are answers, or came too late: there is a route.
+                if let Err(
+                    Error::Transport { .. }
+                    | Error::MissingTlsConfig { .. }
+                    | Error::NoResponse { .. },
+                ) = &res
+                {
+                    self.look_for_route(&mut self.no_route_until.lock().expect("poisoned"));
+                }
+                res
+            })
+            .await
+            .map_err(map_resolve_error)
     }
 
     fn is_paused(&self) -> bool {
@@ -613,6 +630,50 @@ impl DefaultResolver {
         let nameservers = self.resolver.configured_nameservers();
         let addrs = nameservers.iter().map(|nameserver| nameserver.addr());
         *no_route_until = (!has_route(addrs)).then(|| Instant::now() + NO_ROUTE_PAUSE);
+    }
+}
+
+/// The result of a lookup, for all who wait for it.
+type SharedResult<T> = Result<T, Arc<n0_dns_resolver::Error>>;
+
+/// The lookups of one record type that have not finished yet, by host.
+///
+/// Callers repeat a lookup while it is unanswered, and many ask for the same
+/// host at once. The resolver sends its query again by itself, so another
+/// lookup adds sockets but no better chance of an answer.
+#[derive(Debug, Clone)]
+struct InFlight<T> {
+    lookups: Arc<Mutex<HashMap<String, WeakLookup<T>>>>,
+}
+
+/// Held weakly, so that a lookup ends with the last caller that waits for it.
+type WeakLookup<T> = WeakShared<BoxFuture<SharedResult<T>>>;
+
+impl<T> Default for InFlight<T> {
+    fn default() -> Self {
+        Self {
+            lookups: Default::default(),
+        }
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> InFlight<T> {
+    /// Waits for the unfinished lookup of `host`, or else for `lookup`.
+    fn join_or_start(
+        &self,
+        host: String,
+        lookup: impl Future<Output = Result<T, n0_dns_resolver::Error>> + Send + 'static,
+    ) -> Shared<BoxFuture<SharedResult<T>>> {
+        let unfinished = |weak: &WeakLookup<T>| weak.upgrade().filter(|l| l.peek().is_none());
+        let mut lookups = self.lookups.lock().expect("poisoned");
+        if let Some(shared) = lookups.get(&host).and_then(unfinished) {
+            return shared;
+        }
+        lookups.retain(|_, weak| unfinished(weak).is_some());
+        let lookup: BoxFuture<_> = Box::pin(async move { lookup.await.map_err(Arc::new) });
+        let shared = lookup.shared();
+        lookups.insert(host, shared.downgrade().expect("not polled yet"));
+        shared
     }
 }
 
@@ -652,27 +713,33 @@ fn is_no_route(err: &std::io::Error) -> bool {
 
 impl Resolver for DefaultResolver {
     fn lookup_ipv4(&self, host: String) -> BoxFuture<Result<BoxIter<Ipv4Addr>, DnsError>> {
-        let this = self.clone();
+        let (resolver, name) = (self.resolver.clone(), host.clone());
+        let lookup = async move { resolver.lookup_ipv4(name).await };
+        let lookup = self.clone().run(self.ipv4_lookups.clone(), host, lookup);
         Box::pin(async move {
-            let list = this.run(this.resolver.lookup_ipv4(host)).await?;
+            let list = lookup.await?;
             let iter: BoxIter<_> = Box::new(list.into_iter());
             Ok(iter)
         })
     }
 
     fn lookup_ipv6(&self, host: String) -> BoxFuture<Result<BoxIter<Ipv6Addr>, DnsError>> {
-        let this = self.clone();
+        let (resolver, name) = (self.resolver.clone(), host.clone());
+        let lookup = async move { resolver.lookup_ipv6(name).await };
+        let lookup = self.clone().run(self.ipv6_lookups.clone(), host, lookup);
         Box::pin(async move {
-            let list = this.run(this.resolver.lookup_ipv6(host)).await?;
+            let list = lookup.await?;
             let iter: BoxIter<_> = Box::new(list.into_iter());
             Ok(iter)
         })
     }
 
     fn lookup_txt(&self, host: String) -> BoxFuture<Result<BoxIter<TxtRecordData>, DnsError>> {
-        let this = self.clone();
+        let (resolver, name) = (self.resolver.clone(), host.clone());
+        let lookup = async move { resolver.lookup_txt(name).await };
+        let lookup = self.clone().run(self.txt_lookups.clone(), host, lookup);
         Box::pin(async move {
-            let list = this.run(this.resolver.lookup_txt(host)).await?;
+            let list = lookup.await?;
             let iter: BoxIter<TxtRecordData> = Box::new(list.into_iter().map(convert_txt));
             Ok(iter)
         })
@@ -694,14 +761,14 @@ impl Resolver for DefaultResolver {
 /// to their own variant; every other cause becomes [`DnsError::Resolve`] carrying
 /// the original error as its [`AnyError`] source, which callers can downcast (see
 /// the [`DnsError`] docs).
-fn map_resolve_error(err: n0_dns_resolver::Error) -> DnsError {
+fn map_resolve_error(err: Arc<n0_dns_resolver::Error>) -> DnsError {
     use n0_dns_resolver::Error as E;
-    match err {
+    match &*err {
         E::Timeout { .. } => e!(DnsError::Timeout),
         E::NoResponse { .. } => e!(DnsError::NoResponse),
         E::NxDomain { .. } => e!(DnsError::NxDomain),
         E::InvalidResponse { .. } => e!(DnsError::InvalidResponse),
-        other => e!(DnsError::Resolve, AnyError::from_stack(other)),
+        _ => e!(DnsError::Resolve, AnyError::from_std(err)),
     }
 }
 
@@ -1332,7 +1399,7 @@ fn add_jitter(delay: &u64) -> Duration {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use n0_tracing_test::traced_test;
 
@@ -1363,7 +1430,13 @@ pub(crate) mod tests {
                 ))
                 .build(),
         );
-        let answers = async || resolver.run(async { Ok(()) }).await.is_ok();
+        let answers = async || {
+            resolver
+                .clone()
+                .run(InFlight::default(), String::new(), async { Ok(()) })
+                .await
+                .is_ok()
+        };
         assert!(answers().await);
         let pause = |until| *resolver.no_route_until.lock().unwrap() = Some(until);
         pause(Instant::now() + Duration::from_secs(60));
@@ -1443,6 +1516,63 @@ pub(crate) mod tests {
     }
 
     const CLOUDFLARE_IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1));
+
+    /// Lookups of one host share a single one, until it finishes or nobody waits.
+    #[tokio::test]
+    async fn unfinished_lookups_are_shared() {
+        let started = Arc::new(AtomicUsize::new(0));
+        let (answer, answered) = tokio::sync::watch::channel(false);
+        let lookups = InFlight::default();
+        let lookup = |host: &str| {
+            let (started, mut answered) = (started.clone(), answered.clone());
+            lookups.join_or_start(host.to_string(), async move {
+                let n = started.fetch_add(1, Ordering::Relaxed);
+                answered.wait_for(|answered| *answered).await.unwrap();
+                Ok(n)
+            })
+        };
+        let wait = Duration::from_millis(10);
+
+        // Everybody gives up, so that lookup is gone.
+        assert!(time::timeout(wait, lookup("a")).await.is_err());
+
+        // The first caller gives up while the second waits, which still gets the
+        // answer. Another host has its own lookup.
+        let first = time::timeout(wait, lookup("a"));
+        let (second, other) = (lookup("a"), lookup("b"));
+        let answer = async {
+            time::sleep(wait * 5).await;
+            answer.send(true).unwrap();
+        };
+        let all = async { tokio::join!(first, second, other, answer) };
+        let (first, second, other, ()) = time::timeout(DNS_TIMEOUT, all).await.unwrap();
+        assert!(first.is_err());
+        assert_eq!([second.unwrap(), other.unwrap()], [1, 2]);
+
+        // A finished lookup is not used again.
+        let finished = lookup("a");
+        assert_eq!(finished.clone().await.unwrap(), 3);
+        assert_eq!(lookup("a").await.unwrap(), 4);
+        drop(finished);
+    }
+
+    /// A failed lookup fails for all who wait for it, and the next one tries again.
+    #[tokio::test]
+    async fn a_shared_failure_is_not_kept() {
+        let lookups = InFlight::default();
+        let lookup = |res: Result<(), n0_dns_resolver::Error>| {
+            lookups.join_or_start("a".to_string(), async move {
+                time::sleep(Duration::from_millis(10)).await;
+                res
+            })
+        };
+        // A name with an empty label fails without asking anyone.
+        let resolver = n0_dns_resolver::DnsResolver::builder().build();
+        let failure = resolver.lookup_ipv4("a..b").await.unwrap_err();
+        let (first, second) = tokio::join!(lookup(Err(failure)), lookup(Ok(())));
+        assert!(first.is_err() && second.is_err());
+        assert!(lookup(Ok(())).await.is_ok());
+    }
 
     #[tokio::test]
     #[traced_test]
